@@ -9,5 +9,6 @@ venv/
 .DS_Store
 policy.json
 policy.tmp
+quickstart_policy.json
 deploy/data/
 .env

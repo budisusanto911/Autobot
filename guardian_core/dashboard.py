@@ -298,8 +298,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById("sparringBox").innerHTML = spHtml;
 
       const p = status.policy;
+      const hd = status.hardening || {};
       document.getElementById("policyBox").innerHTML = `
-        <div class="muted" style="margin-bottom:8px;">Policy v${p.version} · Canary Traps: ${p.canary_routes.length}</div>
+        <div class="muted" style="margin-bottom:8px;">
+          Policy v${p.version} · Canary Traps: ${p.canary_routes.length} ·
+          Control Auth: <strong>${hd.control_auth_enabled ? 'ON 🔒' : 'OFF'}</strong> ·
+          Max Body: <strong>${Math.round((hd.max_body_bytes || 1048576) / 1024)} KB</strong> ·
+          413 Blocked: <strong>${s.payload_too_large || 0}</strong>
+        </div>
+        <div class="muted" style="margin-bottom:8px;">Trusted Proxies: <code>${(hd.trusted_proxies || []).join(", ") || "(none — strict direct mode)"}</code></div>
         <div style="margin-bottom:10px;">
           <strong style="font-size:12px;">Virtual Patches (${p.virtual_patches.length}):</strong>
           <div class="pill-list" style="margin-top:4px;">

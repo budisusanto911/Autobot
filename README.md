@@ -121,7 +121,81 @@ Supaya ekspektasi realistis sebelum dipakai di environment nyata, berikut batasa
 
 ---
 
-## Panduan Implementasi Lengkap
+## Cara Testing Sendiri (Step-by-Step, Anti-Bingung)
+
+Kalau kamu baru clone repo ini dan bingung mulai testing dari mana, pilih salah satu dari 3 cara berikut:
+
+### Opsi A — Paling Cepat: 1 Perintah Langsung Jalan + Simulasi Otomatis (`quickstart`)
+Cukup jalankan **1 perintah ini** (otomatis menyalakan Demo App `:3000`, Guardian Shield `:8080`, Dashboard `:9090`, sekaligus menjalankan simulasi 5 fase serangan dan membiarkan Dashboard tetap hidup untuk kamu cek di browser):
+
+```bash
+python3 -m guardian_core quickstart
+```
+Lalu langsung buka browser ke **`http://127.0.0.1:9090`** untuk melihat Police Decision Cards, panel 🤖 Autobot AI Brain, hasil Replay Proof-of-Fix (`4/4 Tertahan`), dan Active Containments.
+
+*(Kalau mau menyalakan server tanpa simulasi otomatis supaya kamu bisa tembak sendiri dari nol, tambahkan flag `--no-sim`.)*
+
+### Opsi B — Testing Manual Pakai `curl` (Lihat Reaksi Langsung 1 per 1)
+Saat `quickstart` (atau `serve`) sedang berjalan, buka terminal baru dan copy-paste perintah di bawah satu per satu:
+
+```bash
+# 1. Request user normal -> HARUS HTTP 200 OK
+curl -i "http://127.0.0.1:8080/api/products?q=Pro"
+
+# 2. Serangan SQLi klasik -> DIBLOKIR HTTP 403 (virtual_patch_blocked)
+curl -i "http://127.0.0.1:8080/api/products?q=x%27%20OR%201=1--"
+
+# 3. Serangan mutasi SSTI (hasil belajar Autobot) -> DIBLOKIR HTTP 403
+curl -i "http://127.0.0.1:8080/api/products?q=%7B%7B7*7%7D%7D"
+
+# 4. Akses admin tanpa header Authorization -> DIBLOKIR HTTP 403
+curl -i "http://127.0.0.1:8080/api/admin/export"
+
+# 5. Sentuh Canary Trap -> HTTP 200 DECOY berisi honeytoken palsu + IP otomatis di-tarpit!
+curl -i "http://127.0.0.1:8080/api/internal/debug-export"
+
+# 6. Coba ulang request normal setelah kena tarpit -> masuk Decoy Labyrinth (umpan palsu)
+curl -i "http://127.0.0.1:8080/api/products?q=Pro"
+```
+Atau jalankan ulang seluruh simulasi 5 fase kapan saja terhadap Guardian yang sedang jalan:
+```bash
+python3 examples/simulate_attack.py --shield http://127.0.0.1:8080 --control http://127.0.0.1:9090
+```
+
+### Opsi C — Testing Terhadap Aplikasi Kamu Sendiri (Laravel / Express / Django / Go)
+1. Jalankan aplikasimu seperti biasa (misal di `http://127.0.0.1:8000`).
+2. Jalankan Guardian di depannya dalam mode sparring:
+   ```bash
+   python3 -m guardian_core serve --upstream http://127.0.0.1:8000 --mode sparring --policy ./policy.json
+   ```
+3. Pakai aplikasimu normal sebentar lewat `http://127.0.0.1:8080`, lalu jalankan scanner/pentest (ARTEX / Decepticon / Nuclei / sqlmap) ke `http://127.0.0.1:8080`.
+4. Jalankan `compile` & `verify`:
+   ```bash
+   python3 -m guardian_core compile --control http://127.0.0.1:9090
+   python3 -m guardian_core verify --control http://127.0.0.1:9090
+   ```
+
+---
+
+## Panduan Implementasi & Rollout Production
+
+### Topologi Production yang Direkomendasikan
+```text
+Internet (HTTPS :443)
+   ▼
+[Cloudflare / Nginx / Load Balancer]
+   ├── /static/*, /assets/*, /uploads/*  ──► Langsung ke CDN / S3 / App
+   └── /api/*, /auth/*, /admin/*         ──► [Guardian Shield :8080] (trusted_proxies = IP Nginx)
+                                                    ▼
+                                             [Aplikasi Kamu :3000] ──(Thin SDK + Token)──► [Guardian Control :9090]
+[Falco / auditd di host] ────────────(POST /api/v1/ingest/server)─────────────────────────►          ▲
+[Tim Dev/Sec via VPN / Tailscale + Basic Auth Token] ────────────────────────────────────────────────┘
+```
+
+### Strategi Rollout Bertahap (Aman Tanpa Ganggu User Normal)
+1. **Hari 1–3 (Observasi & Baseline):** Jalankan `--mode guard --autonomy advisory --autobot-shadow` + pasang `GUARDIAN_WEBHOOK_URL` (Slack/Discord). Belum memblokir user—Guardian belajar baseline endpoint & memverifikasi 0% false positive.
+2. **Hari 4–7 (Guarded + Shadow):** Ubah ke `--autonomy guarded --autobot-shadow`. Rule hasil Sparring di staging + Canary/Honeytoken aktif; rule baru dari Autobot masuk mode Shadow dulu untuk di-**Promote** atau **Rollback** 1-klik di Dashboard.
+3. **Operasional Stabil:** Aktifkan `--control-token`, `--trusted-proxies "<IP_NGINX>"`, dan `--max-body-bytes 1048576`. Jalankan Sparring di staging setiap sebelum rilis fitur besar.
 
 Ada 2 tingkat integrasi yang bisa kamu pilih sesuai kebutuhan:
 - **Level 1 — Zero-Code (tanpa ubah kode aplikasi):** Pasang Guardian Shield sebagai *reverse proxy* di depan aplikasimu (berlaku untuk bahasa apa saja).
