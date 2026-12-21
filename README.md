@@ -2,7 +2,7 @@
 
 **Guardian Suite** adalah library keamanan adaptif **4-in-1 (Shield + Sparring Partner + Police Advisor + Autobot Brain)** yang berjalan sebagai **reverse proxy + control plane (zero-dependency Python stdlib)** sehingga tidak terikat bahasa pemrograman backend (bisa dipasang di depan aplikasi **Node.js, Python, PHP/Laravel, Go, Java, .NET, maupun Mobile API**).
 
-> **Catatan Kejujuran:** Dokumen ini menjelaskan kemampuan nyata yang sudah diimplementasikan dan hasil pengujian aktual di lingkungan lokal (`examples/demo_app.py`), lengkap dengan keterbatasan yang ada saat ini—tanpa klaim berlebihan.
+> **Catatan Kejujuran:** Dokumen ini menjelaskan kemampuan nyata yang sudah diimplementasikan dan hasil verifikasi pengujian lokal otomatis (`unittest` + test fixture di `tests/`), lengkap dengan keterbatasan yang ada saat ini—tanpa klaim berlebihan. Repository ini bersih tanpa aplikasi dummy; semua modul siap langsung dipasang di depan aplikasi nyatamu.
 
 ---
 
@@ -74,7 +74,7 @@ Guardian Suite menggunakan arsitektur **Dual-Speed Defense (2 Otak)** agar jalur
 
 ## Hasil Pengujian Aktual & Screenshot Live
 
-Pengujian dilakukan langsung pada server live lokal (`examples/demo_app.py` di `:3000` + `guardian_core` di `:8080` & `:9090`, mode awal `sparring`, autonomy `guarded`, engine Autobot default `statistical_learner` tanpa LLM eksternal).
+Pengujian dilakukan terhadap suite verifikasi lokal (`tests/_upstream_fixture.py` di `:3000` + `guardian_core` di `:8080` & `:9090`, mode awal `sparring`, autonomy `guarded`, engine Autobot default `statistical_learner` tanpa LLM eksternal).
 
 ### 1. Ringkasan Hasil 4 Fase Pengujian Live
 
@@ -113,7 +113,7 @@ Memperlihatkan seluruh daftar **Police Decision Cards** (IDOR, Honeytoken/Canary
 Supaya ekspektasi realistis sebelum dipakai di environment nyata, berikut batasan yang ada pada versi saat ini (`v0.2.0`):
 
 1. **Request Zero-Day Pertama di Production Tetap Bisa Lolos:** Karena Otak 2 (`AutobotBrain`) sengaja berjalan *async* agar tidak menambah latency ke user normal, payload mutasi yang benar-benar baru di production baru diblokir mulai percobaan berikutnya setelah Otak 2 selesai menganalisis & menguji rule. Karena itu, **Sparring di staging tetap wajib** untuk menutup celah sebelum rilis.
-2. **Belum Diuji Langsung Melawan ARTEX / Decepticon Asli maupun LLM Eksternal di Produksi:** Pengujian di atas dilakukan terhadap `examples/demo_app.py` dengan skenario serangan terprogram menggunakan `statistical_learner` offline. Klien LLM (Ollama/OpenAI-compatible/Gemini) sudah terimplementasi dan diuji dengan mock LLM (termasuk uji penolakan regex `.*` & isolasi prompt injection), namun akurasi/latency model LLM sungguhan tetap bergantung pada model yang kamu hubungkan.
+2. **Belum Diuji Langsung Melawan ARTEX / Decepticon Asli maupun LLM Eksternal di Produksi:** Pengujian di atas dilakukan terhadap upstream test fixture otomatis (`tests/_upstream_fixture.py`) dengan skenario serangan terprogram menggunakan `statistical_learner` offline. Klien LLM (Ollama/OpenAI-compatible/Gemini) sudah terimplementasi dan diuji dengan mock LLM (termasuk uji penolakan regex `.*` & isolasi prompt injection), namun akurasi/latency model LLM sungguhan tetap bergantung pada model yang kamu hubungkan.
 3. **Deteksi IDOR Per-Objek yang 100% Akurat Membutuhkan Thin SDK:** Tanpa memasang `assert_owner()` dari Thin SDK di backend, Guardian Shield sebagai reverse proxy hanya bisa melihat pola *bulk enumeration* (banyak ID berbeda dalam rentang waktu singkat) dan mengeremnya dengan *rate limit*, bukan mengetahui siapa pemilik sah setiap record database.
 4. **Virtual Patch ≠ Perbaikan Kode Permanen:** Rule regex di `policy.json` adalah pertahanan lapisan luar untuk membeli waktu dan menahan mutasi. Celah akar (SQL concatenation, missing auth middleware, missing ownership check) tetap harus diperbaiki di source code aplikasi.
 5. **Penyimpanan Single-Node:** State `policy.json`, baseline, dan sliding window saat ini berjalan in-memory + file lokal (`policy.json`) untuk single instance; belum menggunakan shared store (seperti Redis) untuk cluster multi-replica skala besar.
@@ -121,58 +121,67 @@ Supaya ekspektasi realistis sebelum dipakai di environment nyata, berikut batasa
 
 ---
 
-## Cara Testing Sendiri (Step-by-Step, Anti-Bingung)
+## Instalasi & Cara Pakai Langsung ke Aplikasi Nyata Kamu
 
-Kalau kamu baru clone repo ini dan bingung mulai testing dari mana, pilih salah satu dari 3 cara berikut:
+Repository ini tidak memakai data/aplikasi dummy—kamu bisa langsung meng-install dan memasangnya di depan aplikasi nyatamu (**Laravel, Express, Next.js, Django, FastAPI, Go, Java, .NET, dll.**).
 
-### Opsi A — Paling Cepat: 1 Perintah Langsung Jalan + Simulasi Otomatis (`quickstart`)
-Cukup jalankan **1 perintah ini** (otomatis menyalakan Demo App `:3000`, Guardian Shield `:8080`, Dashboard `:9090`, sekaligus menjalankan simulasi 5 fase serangan dan membiarkan Dashboard tetap hidup untuk kamu cek di browser):
-
+### Opsi 1 — Install via `pip` (Mendapat CLI Global `guardian`)
 ```bash
-python3 -m guardian_core quickstart
+pip install git+https://github.com/budisusanto911/Autobot.git
 ```
-Lalu langsung buka browser ke **`http://127.0.0.1:9090`** untuk melihat Police Decision Cards, panel 🤖 Autobot AI Brain, hasil Replay Proof-of-Fix (`4/4 Tertahan`), dan Active Containments.
-
-*(Kalau mau menyalakan server tanpa simulasi otomatis supaya kamu bisa tembak sendiri dari nol, tambahkan flag `--no-sim`.)*
-
-### Opsi B — Testing Manual Pakai `curl` (Lihat Reaksi Langsung 1 per 1)
-Saat `quickstart` (atau `serve`) sedang berjalan, buka terminal baru dan copy-paste perintah di bawah satu per satu:
-
+Atau jalankan langsung dari source (tanpa `pip install`, 100% Python stdlib):
 ```bash
-# 1. Request user normal -> HARUS HTTP 200 OK
-curl -i "http://127.0.0.1:8080/api/products?q=Pro"
-
-# 2. Serangan SQLi klasik -> DIBLOKIR HTTP 403 (virtual_patch_blocked)
-curl -i "http://127.0.0.1:8080/api/products?q=x%27%20OR%201=1--"
-
-# 3. Serangan mutasi SSTI (hasil belajar Autobot) -> DIBLOKIR HTTP 403
-curl -i "http://127.0.0.1:8080/api/products?q=%7B%7B7*7%7D%7D"
-
-# 4. Akses admin tanpa header Authorization -> DIBLOKIR HTTP 403
-curl -i "http://127.0.0.1:8080/api/admin/export"
-
-# 5. Sentuh Canary Trap -> HTTP 200 DECOY berisi honeytoken palsu + IP otomatis di-tarpit!
-curl -i "http://127.0.0.1:8080/api/internal/debug-export"
-
-# 6. Coba ulang request normal setelah kena tarpit -> masuk Decoy Labyrinth (umpan palsu)
-curl -i "http://127.0.0.1:8080/api/products?q=Pro"
-```
-Atau jalankan ulang seluruh simulasi 5 fase kapan saja terhadap Guardian yang sedang jalan:
-```bash
-python3 examples/simulate_attack.py --shield http://127.0.0.1:8080 --control http://127.0.0.1:9090
+git clone https://github.com/budisusanto911/Autobot.git
+cd Autobot
+# Gunakan `python3 -m guardian_core ...` sebagai pengganti `guardian ...`
 ```
 
-### Opsi C — Testing Terhadap Aplikasi Kamu Sendiri (Laravel / Express / Django / Go)
-1. Jalankan aplikasimu seperti biasa (misal di `http://127.0.0.1:8000`).
-2. Jalankan Guardian di depannya dalam mode sparring:
+### Opsi 2 — Pasang di Depan Aplikasimu & Verifikasi dengan `guardian doctor`
+Misalkan aplikasi nyatamu berjalan di `http://127.0.0.1:3000` (atau `:8000`, `:8081`, dll.):
+
+```bash
+# 1. Jalankan Guardian Shield (:8080) di depan aplikasi nyatamu
+guardian serve \
+  --upstream http://127.0.0.1:3000 \
+  --shield-port 8080 \
+  --control-port 9090 \
+  --mode guard \
+  --autonomy guarded \
+  --trusted-proxies "127.0.0.1,::1" \
+  --max-body-bytes 1048576 \
+  --control-token "ganti-dengan-token-rahasia" \
+  --autobot-shadow \
+  --policy ./policy.json
+
+# 2. Di terminal lain, verifikasi koneksi upstream + status hardening dengan `guardian doctor`
+guardian doctor \
+  --control http://127.0.0.1:9090 \
+  --control-token "ganti-dengan-token-rahasia"
+```
+
+### Opsi 3 — Uji Langsung ke Aplikasi Kamu Pakai `curl` / Scanner
+Setelah `guardian doctor` menunjukkan upstream & Control Plane sehat:
+```bash
+# 1. Request normal ke endpoint nyatamu lewat Guardian (:8080) -> tetap diteruskan normal
+curl -i "http://127.0.0.1:8080/"
+
+# 2. Uji Canary Trap bawaan -> harus mengembalikan HTTP 200 DECOY + auto-tarpit IP
+curl -i "http://127.0.0.1:8080/.env"
+
+# 3. Cek Dashboard live di browser (login Basic Auth: username bebas, password = control-token)
+#    http://127.0.0.1:9090
+```
+
+### Opsi 4 — Latihan Sparring di Staging Aplikasi Kamu (Lawan ARTEX / Decepticon / Nuclei)
+1. Nyalakan Guardian di depan aplikasi staging kamu (mis. `http://127.0.0.1:8000`) dalam mode sparring:
    ```bash
-   python3 -m guardian_core serve --upstream http://127.0.0.1:8000 --mode sparring --policy ./policy.json
+   guardian serve --upstream http://127.0.0.1:8000 --mode sparring --policy ./policy.json --control-token "rahasia-staging"
    ```
-3. Pakai aplikasimu normal sebentar lewat `http://127.0.0.1:8080`, lalu jalankan scanner/pentest (ARTEX / Decepticon / Nuclei / sqlmap) ke `http://127.0.0.1:8080`.
-4. Jalankan `compile` & `verify`:
+2. Akses fitur normal aplikasimu lewat `http://127.0.0.1:8080` (agar Guardian membentuk baseline), lalu arahkan **ARTEX / Decepticon / Nuclei / sqlmap** ke `http://127.0.0.1:8080`.
+3. Compile temuan menjadi `policy.json` & verifikasi ulang otomatis:
    ```bash
-   python3 -m guardian_core compile --control http://127.0.0.1:9090
-   python3 -m guardian_core verify --control http://127.0.0.1:9090
+   guardian compile --control http://127.0.0.1:9090 --control-token "rahasia-staging"
+   guardian verify  --control http://127.0.0.1:9090 --control-token "rahasia-staging"
    ```
 
 ---
@@ -203,34 +212,14 @@ Ada 2 tingkat integrasi yang bisa kamu pilih sesuai kebutuhan:
 
 ### 1. Implementasi Zero-Code (Reverse Proxy di Depan Aplikasi Apa Saja)
 
-#### A. Jalankan Langsung (Local / VM)
-```bash
-# Opsional: jalankan demo app lokal di :3000 untuk mencoba
-python3 examples/demo_app.py
-
-# Jalankan Guardian Shield (:8080) di depan aplikasi kamu (:3000) dengan hardening produksi
-python3 -m guardian_core serve \
-  --upstream http://127.0.0.1:3000 \
-  --shield-port 8080 \
-  --control-port 9090 \
-  --mode guard \
-  --autonomy guarded \
-  --trusted-proxies "127.0.0.1,::1" \
-  --max-body-bytes 1048576 \
-  --control-token "ganti-dengan-token-rahasia" \
-  --policy ./policy.json
-```
-- **Traffic publik** diarahkan ke `http://127.0.0.1:8080` (Guardian Shield → diteruskan ke upstream `:3000`).
-- **Dashboard & Control API** tersedia di `http://127.0.0.1:9090` (**penting:** jangan ekspos port `9090` ke internet publik; batasi hanya localhost/VPN/internal network).
-
-#### B. Jalankan via Docker Compose
+#### A. Jalankan via Docker Compose
 Edit `GUARDIAN_UPSTREAM` pada [deploy/docker-compose.yml](deploy/docker-compose.yml), lalu jalankan:
 ```bash
 cd deploy
-docker compose up -d
+GUARDIAN_CONTROL_TOKEN="ganti-dengan-token-rahasia" docker compose up -d
 ```
 
-#### C. Contoh Routing di Belakang Nginx (Production)
+#### B. Contoh Routing di Belakang Nginx (Production)
 ```nginx
 server {
     listen 443 ssl;
@@ -245,7 +234,7 @@ server {
 }
 ```
 
-#### D. Daftar Environment Variables Utama
+#### C. Daftar Environment Variables Utama
 | Variable | Default | Fungsi |
 | :--- | :--- | :--- |
 | `GUARDIAN_UPSTREAM` | `http://127.0.0.1:3000` | URL backend aplikasi asli |

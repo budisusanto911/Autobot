@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from examples.demo_app import start_demo_app
+from tests._upstream_fixture import start_test_upstream
 from guardian_core.policy import PolicyStore
 from guardian_core.server import GuardianRuntime
 from guardian_core.shield import ShieldEngine
@@ -136,7 +136,7 @@ class HardeningRuntimeE2ETest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.policy_path = os.path.join(self._tmpdir.name, "policy.json")
-        self.demo_srv, self.demo_port = start_demo_app("127.0.0.1", 0)
+        self.demo_srv, self.demo_port = start_test_upstream("127.0.0.1", 0)
         threading.Thread(target=self.demo_srv.serve_forever, daemon=True).start()
 
         self.secret_token = "grd-super-secret-control-token-99"

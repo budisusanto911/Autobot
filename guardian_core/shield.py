@@ -158,7 +158,7 @@ class ShieldEngine:
         auth = headers.get("Authorization") or headers.get("authorization") or ""
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
-            # Support demo tokens formatted as "user_*" / "tok_*" or deterministic sha256 fingerprint
+            # Preserve explicit user_*/tok_* prefixes or compute deterministic SHA-256 fingerprint
             if tok.startswith("user_") or tok.startswith("tok_"):
                 return tok
             digest = hashlib.sha256(tok.encode("utf-8", errors="replace")).hexdigest()[:12]

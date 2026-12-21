@@ -89,7 +89,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         <section class="panel">
           <h2>🥊 Sparring & Proof-of-Fix</h2>
-          <div id="sparringBox"><p class="muted">Jalankan ARTEX/Decepticon/Simulator pada mode SPARRING, lalu klik "Compile Sparring → Immunity".</p></div>
+          <div id="sparringBox"><p class="muted">Jalankan ARTEX/Decepticon/Scanner pada mode SPARRING, lalu klik "Compile Sparring → Immunity".</p></div>
         </section>
 
         <section class="panel">

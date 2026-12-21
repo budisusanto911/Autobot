@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from examples.demo_app import start_demo_app
+from tests._upstream_fixture import start_test_upstream
 from guardian_core.server import GuardianRuntime
 from sdks.python.guardian_sdk import GuardianClient
 
@@ -47,7 +47,7 @@ class GuardianSuiteE2ETest(unittest.TestCase):
         self._tmpdir = tempfile.TemporaryDirectory()
         self.policy_path = os.path.join(self._tmpdir.name, "policy.json")
 
-        self.demo_srv, self.demo_port = start_demo_app("127.0.0.1", 0)
+        self.demo_srv, self.demo_port = start_test_upstream("127.0.0.1", 0)
         self.demo_thread = threading.Thread(target=self.demo_srv.serve_forever, daemon=True)
         self.demo_thread.start()
 

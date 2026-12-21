@@ -1,4 +1,4 @@
-"""Local demo upstream web/API app for testing Guardian Suite locally (strictly local test fixture)."""
+"""Internal local HTTP upstream test fixture used exclusively by automated E2E tests."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ SAMPLE_PRODUCTS = [
 ]
 
 
-class DemoAppHandler(BaseHTTPRequestHandler):
+class TestUpstreamHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -45,10 +45,9 @@ class DemoAppHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/health":
-            self._json(200, {"status": "healthy", "service": "demo-upstream"})
+            self._json(200, {"status": "healthy", "service": "test-upstream"})
             return
 
-        # Normal product search (simulates an unvalidated query flaw for local defensive testing)
         if path == "/api/products":
             q = qs.get("q", [""])[0]
             if "1=1" in q or "union select" in q.lower():
@@ -68,7 +67,6 @@ class DemoAppHandler(BaseHTTPRequestHandler):
             self._json(200, {"count": len(matched), "records": matched})
             return
 
-        # Order detail endpoint (simulates missing ownership check for IDOR defensive testing)
         m = re.match(r"^/api/orders/(\d+)$", path)
         if m:
             oid = m.group(1)
@@ -79,7 +77,6 @@ class DemoAppHandler(BaseHTTPRequestHandler):
             self._json(200, order)
             return
 
-        # Unprotected admin export endpoint (simulates missing auth header for defensive testing)
         if path == "/api/admin/export":
             self._json(200, {"exported_records": len(SAMPLE_ORDERS), "orders": list(SAMPLE_ORDERS.values())})
             return
@@ -95,15 +92,6 @@ class DemoAppHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "Route not found"})
 
 
-def start_demo_app(host: str = "127.0.0.1", port: int = 0) -> Tuple[ThreadingHTTPServer, int]:
-    server = ThreadingHTTPServer((host, port), DemoAppHandler)
+def start_test_upstream(host: str = "127.0.0.1", port: int = 0) -> Tuple[ThreadingHTTPServer, int]:
+    server = ThreadingHTTPServer((host, port), TestUpstreamHandler)
     return server, server.server_address[1]
-
-
-if __name__ == "__main__":
-    srv, bound_port = start_demo_app("127.0.0.1", 3000)
-    print(f"Demo upstream app running on http://127.0.0.1:{bound_port}")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        srv.shutdown()

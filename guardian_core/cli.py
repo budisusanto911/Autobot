@@ -1,14 +1,14 @@
-"""CLI entrypoint for Guardian Suite (`serve`, `compile`, `verify`, `status`)."""
+"""CLI entrypoint for Guardian Suite (`serve`, `compile`, `verify`, `status`, `autobot`, `doctor`)."""
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
-import threading
+import urllib.parse
 import urllib.request
-from pathlib import Path
 
 from .server import GuardianRuntime
 
@@ -75,17 +75,13 @@ def main(argv: list[str] | None = None) -> int:
     p_autobot.add_argument("--control", default="http://127.0.0.1:9090")
     p_autobot.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
 
-    p_qs = sub.add_parser(
-        "quickstart",
-        help="1-command interactive sandbox: start Demo App + Guardian Suite + run live attack simulation",
+    p_doc = sub.add_parser(
+        "doctor",
+        help="Verify real upstream connectivity, Guardian health, and production hardening settings",
     )
-    p_qs.add_argument("--shield-port", type=int, default=8080)
-    p_qs.add_argument("--control-port", type=int, default=9090)
-    p_qs.add_argument("--app-port", type=int, default=3000)
-    p_qs.add_argument("--policy", default="./quickstart_policy.json")
-    p_qs.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
-    p_qs.add_argument("--no-sim", action="store_true", help="Start servers only without running automatic simulation")
-    p_qs.add_argument("--exit-after-sim", action="store_true", help="Exit immediately after simulation completes (for CI/testing)")
+    p_doc.add_argument("--control", default="http://127.0.0.1:9090", help="Guardian Control Plane URL")
+    p_doc.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""), help="Control API token if auth is enabled")
+    p_doc.add_argument("--upstream", default="", help="Optional override URL of your real upstream app to probe directly")
 
     args = parser.parse_args(argv)
 
@@ -146,65 +142,63 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0
 
-    if args.command == "quickstart":
-        root_dir = Path(__file__).resolve().parent.parent
-        if str(root_dir) not in sys.path:
-            sys.path.insert(0, str(root_dir))
-        from examples.demo_app import start_demo_app
-        from examples.simulate_attack import run_simulation
+    if args.command == "doctor":
+        checks: list[tuple[str, bool, str]] = []
+        status_data: dict = {}
 
-        demo_srv, demo_port = start_demo_app("127.0.0.1", args.app_port)
-        threading.Thread(target=demo_srv.serve_forever, daemon=True, name="demo-upstream").start()
-
-        rt = GuardianRuntime(
-            upstream_url=f"http://127.0.0.1:{demo_port}",
-            policy_path=args.policy,
-            shield_host="127.0.0.1",
-            shield_port=args.shield_port,
-            control_host="127.0.0.1",
-            control_port=args.control_port,
-            mode="sparring",
-            autonomy="guarded",
-            control_token=args.control_token or None,
-        )
-        rt.policy.tarpit_delay_ms = 200
-        sp, cp = rt.start(blocking=False)
-
-        print("🚀 Guardian Suite Quickstart Sandbox aktif!")
-        print(f"   ├─ Demo Upstream : http://127.0.0.1:{demo_port}")
-        print(f"   ├─ Shield Proxy  : http://127.0.0.1:{sp}  (arahkan curl/browser/scanner ke sini)")
-        print(f"   ├─ Dashboard UI  : http://127.0.0.1:{cp}  (auth={'ON' if rt.control_token else 'OFF'})")
-        print(f"   └─ Policy File   : {args.policy}")
-
-        if not args.no_sim:
-            run_simulation(
-                shield_url=f"http://127.0.0.1:{sp}",
-                control_url=f"http://127.0.0.1:{cp}",
-                control_token=rt.control_token,
-                verbose=True,
-            )
-
-        if args.exit_after_sim:
-            rt.stop()
-            demo_srv.shutdown()
-            demo_srv.server_close()
-            return 0
-
-        print("\n💡 Coba tes manual di terminal lain sekarang:")
-        print(f"   curl 'http://127.0.0.1:{sp}/api/products?q=Pro'                         # Normal -> 200 OK")
-        print(f"   curl 'http://127.0.0.1:{sp}/api/products?q=x%27%20OR%201=1--'           # SQLi   -> 403 Blocked")
-        print(f"   curl 'http://127.0.0.1:{sp}/api/products?q=%7B%7B7*7%7D%7D'             # SSTI   -> 403 Blocked")
-        print(f"   curl 'http://127.0.0.1:{sp}/api/internal/debug-export'                  # Canary -> 200 Decoy + Tarpit")
-        print("\nTekan Ctrl+C untuk berhenti...")
+        # 1. Check Guardian Control Plane connectivity & auth
         try:
-            for t in rt._threads:
-                t.join()
-        except KeyboardInterrupt:
-            print("\nStopping Guardian Quickstart Sandbox...")
-            rt.stop()
-            demo_srv.shutdown()
-            demo_srv.server_close()
-        return 0
+            status_data = _get_json(f"{args.control}/api/v1/status", token=args.control_token)
+            checks.append(("Control Plane API", True, f"Reachable at {args.control}"))
+        except Exception as exc:
+            checks.append(("Control Plane API", False, f"Failed to query {args.control}/api/v1/status ({exc})"))
+
+        # 2. Check upstream app reachability
+        upstream_url = args.upstream or status_data.get("upstream", "")
+        if upstream_url:
+            parsed = urllib.parse.urlparse(upstream_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(host, port, timeout=4)
+            try:
+                conn.request("GET", parsed.path or "/")
+                resp = conn.getresponse()
+                resp.read()
+                checks.append(("Upstream Application", True, f"{upstream_url} responded HTTP {resp.status}"))
+            except Exception as exc:
+                checks.append(("Upstream Application", False, f"Cannot reach {upstream_url} ({exc})"))
+            finally:
+                conn.close()
+        else:
+            checks.append(("Upstream Application", False, "No upstream URL known (pass --upstream or start Guardian first)"))
+
+        # 3. Check production hardening posture
+        if status_data:
+            hd = status_data.get("hardening", {})
+            auth_on = bool(hd.get("control_auth_enabled"))
+            checks.append(
+                (
+                    "Control Plane Auth",
+                    auth_on,
+                    "Enabled (Bearer/Basic Auth)" if auth_on else "DISABLED — set --control-token / GUARDIAN_CONTROL_TOKEN for production!",
+                )
+            )
+            tp = hd.get("trusted_proxies", [])
+            checks.append(("Trusted Proxies", True, f"{tp if tp else '[] (strict direct mode)'}"))
+            checks.append(("Max Body Limit", True, f"{hd.get('max_body_bytes', 0)} bytes"))
+            ab = status_data.get("autobot", {})
+            checks.append(("Autobot Brain", bool(ab.get("enabled", True)), f"engine={ab.get('engine')} shadow={ab.get('shadow_mode')}"))
+
+        all_ok = True
+        print("🩺 Guardian Production Readiness Doctor")
+        print("---------------------------------------")
+        for name, ok, detail in checks:
+            icon = "✅" if ok else "⚠️ "
+            if not ok and name in ("Control Plane API", "Upstream Application"):
+                all_ok = False
+            print(f"  {icon} {name:<22}: {detail}")
+        return 0 if all_ok else 1
 
     return 1
 
