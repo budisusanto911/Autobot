@@ -19,6 +19,7 @@ type GuardResult struct {
 
 type Client struct {
 	CoreURL    string
+	APIToken   string
 	HTTPClient *http.Client
 }
 
@@ -32,6 +33,11 @@ func NewClient(coreURL string) *Client {
 			Timeout: 250 * time.Millisecond,
 		},
 	}
+}
+
+func (c *Client) WithToken(token string) *Client {
+	c.APIToken = token
+	return c
 }
 
 func (c *Client) AssertOwner(ctx context.Context, actorID, ownerID, resource, path, method, clientIP string) GuardResult {
@@ -52,6 +58,9 @@ func (c *Client) AssertOwner(ctx context.Context, actorID, ownerID, resource, pa
 		return GuardResult{Allowed: true}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.APIToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIToken)
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		// Strict Fail-Open

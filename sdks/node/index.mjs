@@ -4,18 +4,21 @@
  */
 
 export class GuardianClient {
-  constructor({ coreUrl = "http://127.0.0.1:9090", timeoutMs = 250 } = {}) {
+  constructor({ coreUrl = "http://127.0.0.1:9090", timeoutMs = 250, apiToken = "" } = {}) {
     this.coreUrl = coreUrl.replace(/\/+$/, "");
     this.timeoutMs = timeoutMs;
+    this.apiToken = apiToken;
   }
 
   async _post(path, payload) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
+      const headers = { "Content-Type": "application/json" };
+      if (this.apiToken) headers.Authorization = `Bearer ${this.apiToken}`;
       const res = await fetch(`${this.coreUrl}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
         signal: controller.signal,
       });

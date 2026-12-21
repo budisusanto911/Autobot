@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -10,6 +11,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .models import VirtualPatchRule, new_id, now_ts
+
+
+DEFAULT_TRUSTED_PROXIES = ["127.0.0.1", "::1"]
+DEFAULT_MAX_BODY_BYTES = 1_048_576  # 1 MiB
 
 
 DEFAULT_CANARY_ROUTES = [
@@ -55,6 +60,10 @@ class PolicyStore:
         self.idor_enum_unique_ids_threshold: int = 5
         self.mobile_require_attest_paths: List[str] = []
 
+        # Production Hardening settings
+        self.trusted_proxies: List[str] = list(DEFAULT_TRUSTED_PROXIES)
+        self.max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+
         # Autobot AI Adaptive Defense settings
         self.autobot_enabled: bool = True
         self.autobot_shadow_mode: bool = False  # When True in guarded mode, new AI rules start in monitor/shadow mode
@@ -90,6 +99,9 @@ class PolicyStore:
             self.idor_enum_window_sec = int(raw.get("idor_enum_window_sec", 30))
             self.idor_enum_unique_ids_threshold = int(raw.get("idor_enum_unique_ids_threshold", 5))
             self.mobile_require_attest_paths = list(raw.get("mobile_require_attest_paths", []))
+            if "trusted_proxies" in raw:
+                self.trusted_proxies = list(raw.get("trusted_proxies", []))
+            self.max_body_bytes = max(1024, int(raw.get("max_body_bytes", DEFAULT_MAX_BODY_BYTES)))
             self.autobot_enabled = bool(raw.get("autobot_enabled", True))
             self.autobot_shadow_mode = bool(raw.get("autobot_shadow_mode", False))
             self.autobot_decoy_labyrinth = bool(raw.get("autobot_decoy_labyrinth", True))
@@ -129,6 +141,8 @@ class PolicyStore:
                 "idor_enum_window_sec": self.idor_enum_window_sec,
                 "idor_enum_unique_ids_threshold": self.idor_enum_unique_ids_threshold,
                 "mobile_require_attest_paths": list(self.mobile_require_attest_paths),
+                "trusted_proxies": list(self.trusted_proxies),
+                "max_body_bytes": self.max_body_bytes,
                 "autobot_enabled": self.autobot_enabled,
                 "autobot_shadow_mode": self.autobot_shadow_mode,
                 "autobot_decoy_labyrinth": self.autobot_decoy_labyrinth,
@@ -245,6 +259,57 @@ class PolicyStore:
             if persist:
                 self.updated_at = now_ts()
                 self.save()
+
+    def is_trusted_proxy(self, ip_str: str) -> bool:
+        """Return True iff ip_str matches an exact IP or CIDR in trusted_proxies."""
+        if not ip_str:
+            return False
+        cleaned = ip_str.strip()
+        try:
+            addr = ipaddress.ip_address(cleaned)
+        except ValueError:
+            return False
+        with self._lock:
+            proxies = list(self.trusted_proxies)
+        for entry in proxies:
+            e = entry.strip()
+            if not e:
+                continue
+            try:
+                if "/" in e:
+                    if addr in ipaddress.ip_network(e, strict=False):
+                        return True
+                elif addr == ipaddress.ip_address(e):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def resolve_client_ip(self, peer_ip: str, headers: Dict[str, str]) -> Tuple[str, bool]:
+        """Resolve real client IP safely against X-Forwarded-For spoofing.
+
+        Returns (resolved_client_ip, from_trusted_proxy).
+        - If TCP peer_ip is NOT in trusted_proxies: ignore X-Forwarded-For completely and return (peer_ip, False).
+        - If TCP peer_ip IS in trusted_proxies: inspect X-Forwarded-For right-to-left and pick the right-most
+          non-trusted IP (RFC proxy-chain anti-spoofing), returning (ip, True).
+        """
+        if not self.is_trusted_proxy(peer_ip):
+            return peer_ip, False
+
+        xff = ""
+        for k, v in headers.items():
+            if k.lower() == "x-forwarded-for" and v.strip():
+                xff = v
+                break
+        if not xff:
+            return peer_ip, True
+
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        # Walk right-to-left to pick the right-most IP NOT belonging to our own trusted proxies
+        for hop in reversed(hops):
+            if not self.is_trusted_proxy(hop):
+                return hop, True
+        return hops[0] if hops else peer_ip, True
 
     def add_canary_route(self, route: str) -> None:
         with self._lock:

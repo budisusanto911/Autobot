@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -19,21 +20,36 @@ class GuardResult:
 class GuardianClient:
     """Zero-dependency, fail-open client connecting any Python app to Guardian Core."""
 
-    def __init__(self, core_url: str = "http://127.0.0.1:9090", timeout_sec: float = 0.25) -> None:
+    def __init__(
+        self,
+        core_url: str = "http://127.0.0.1:9090",
+        timeout_sec: float = 0.25,
+        api_token: str = "",
+    ) -> None:
         self.core_url = core_url.rstrip("/")
         self.timeout_sec = timeout_sec
+        self.api_token = api_token
 
     def _post(self, path: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         try:
             body = json.dumps(payload).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if self.api_token:
+                headers["Authorization"] = f"Bearer {self.api_token}"
             req = urllib.request.Request(
                 f"{self.core_url}{path}",
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
+            return None
         except Exception:
             # Strict Fail-Open: never break host application if Guardian Core is unavailable
             return None

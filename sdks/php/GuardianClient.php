@@ -11,11 +11,13 @@ final class GuardianClient
 {
     private string $coreUrl;
     private float $timeoutSec;
+    private string $apiToken;
 
-    public function __construct(string $coreUrl = 'http://127.0.0.1:9090', float $timeoutSec = 0.25)
+    public function __construct(string $coreUrl = 'http://127.0.0.1:9090', float $timeoutSec = 0.25, string $apiToken = '')
     {
         $this->coreUrl = rtrim($coreUrl, '/');
         $this->timeoutSec = $timeoutSec;
+        $this->apiToken = $apiToken;
     }
 
     /**
@@ -28,10 +30,14 @@ final class GuardianClient
         if ($json === false) {
             return null;
         }
+        $headers = "Content-Type: application/json\r\nConnection: close\r\n";
+        if ($this->apiToken !== '') {
+            $headers .= "Authorization: Bearer {$this->apiToken}\r\n";
+        }
         $ctx = stream_context_create([
             'http' => [
                 'method' => 'POST',
-                'header' => "Content-Type: application/json\r\nConnection: close\r\n",
+                'header' => $headers,
                 'content' => $json,
                 'timeout' => $this->timeoutSec,
                 'ignore_errors' => true,

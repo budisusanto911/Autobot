@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .autobot import AutobotBrain
 from .dashboard import DASHBOARD_HTML
@@ -19,8 +22,96 @@ from .shield import ShieldEngine
 from .sparring import SparringEngine
 
 
+def _read_bounded_body(
+    rfile: Any,
+    headers: Dict[str, str],
+    max_bytes: int,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Read HTTP request body safely without risking OOM on oversized Content-Length or chunked bodies.
+
+    Returns (body_bytes, None) on success, or (None, error_code) where error_code is
+    "payload_too_large" or "invalid_content_length".
+    """
+    te = ""
+    cl_raw = ""
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl == "transfer-encoding":
+            te = v.lower()
+        elif kl == "content-length":
+            cl_raw = v.strip()
+
+    if "chunked" in te:
+        chunks = bytearray()
+        while True:
+            line = rfile.readline(64)
+            if not line:
+                break
+            size_hex = line.split(b";", 1)[0].strip()
+            try:
+                chunk_size = int(size_hex, 16)
+            except ValueError:
+                return None, "invalid_content_length"
+            if chunk_size == 0:
+                # Consume trailing CRLF
+                rfile.readline(64)
+                break
+            if len(chunks) + chunk_size > max_bytes:
+                return None, "payload_too_large"
+            data = rfile.read(chunk_size)
+            chunks.extend(data)
+            rfile.read(2)  # trailing CRLF after chunk
+        return bytes(chunks), None
+
+    if not cl_raw:
+        return b"", None
+    try:
+        length = int(cl_raw)
+    except ValueError:
+        return None, "invalid_content_length"
+    if length < 0:
+        return None, "invalid_content_length"
+    if length > max_bytes:
+        return None, "payload_too_large"
+    if length == 0:
+        return b"", None
+    return rfile.read(length), None
+
+
+def _check_control_auth(headers: Dict[str, str], expected_token: str) -> bool:
+    """Constant-time verification of Bearer, X-Guardian-Token, or Basic Auth password against expected_token."""
+    if not expected_token:
+        return True
+    token_hdr = ""
+    auth_hdr = ""
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl == "x-guardian-token":
+            token_hdr = v.strip()
+        elif kl == "authorization":
+            auth_hdr = v.strip()
+
+    if token_hdr and hmac.compare_digest(token_hdr, expected_token):
+        return True
+
+    if auth_hdr.lower().startswith("bearer "):
+        supplied = auth_hdr[7:].strip()
+        return hmac.compare_digest(supplied, expected_token)
+
+    if auth_hdr.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="replace")
+            if ":" in decoded:
+                _, pwd = decoded.split(":", 1)
+                return hmac.compare_digest(pwd, expected_token)
+        except Exception:
+            return False
+
+    return False
+
+
 class GuardianRuntime:
-    """Wires Shield, Sparring, PolicyStore, and PoliceAdvisor into one runnable 3-in-1 node."""
+    """Wires Shield, Sparring, PolicyStore, PoliceAdvisor, and AutobotBrain into one runnable 4-in-1 node."""
 
     def __init__(
         self,
@@ -38,6 +129,9 @@ class GuardianRuntime:
         llm_api_key: Optional[str] = None,
         llm_fn: Optional[Callable[[str, str], str]] = None,
         autobot_shadow_mode: Optional[bool] = None,
+        trusted_proxies: Optional[List[str]] = None,
+        max_body_bytes: Optional[int] = None,
+        control_token: Optional[str] = None,
     ) -> None:
         self.policy = PolicyStore(policy_path=policy_path)
         if not (policy_path and self.policy.policy_path and self.policy.policy_path.exists()):
@@ -45,6 +139,22 @@ class GuardianRuntime:
             self.policy.autonomy = autonomy
         if autobot_shadow_mode is not None:
             self.policy.autobot_shadow_mode = bool(autobot_shadow_mode)
+
+        # Hardening config: explicit args override env vars / policy defaults
+        if trusted_proxies is not None:
+            self.policy.trusted_proxies = [p.strip() for p in trusted_proxies if p.strip()]
+        elif "GUARDIAN_TRUSTED_PROXIES" in os.environ:
+            raw_tp = os.environ.get("GUARDIAN_TRUSTED_PROXIES", "")
+            self.policy.trusted_proxies = [p.strip() for p in raw_tp.split(",") if p.strip()]
+
+        if max_body_bytes is not None:
+            self.policy.max_body_bytes = max(1024, int(max_body_bytes))
+        elif os.environ.get("GUARDIAN_MAX_BODY_BYTES"):
+            self.policy.max_body_bytes = max(1024, int(os.environ["GUARDIAN_MAX_BODY_BYTES"]))
+
+        self.control_token: str = (
+            control_token if control_token is not None else os.environ.get("GUARDIAN_CONTROL_TOKEN", "")
+        ).strip()
 
         self.police = PoliceAdvisor(self.policy)
         self.autobot = AutobotBrain(
@@ -99,12 +209,42 @@ class GuardianRuntime:
                 pass
 
             def _proxy(self) -> None:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                body = self.rfile.read(length) if length > 0 else b""
                 headers = {k: v for k, v in self.headers.items()}
-                client_ip = headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0]
+                body, err = _read_bounded_body(self.rfile, headers, runtime.policy.max_body_bytes)
+                if err is not None:
+                    if err == "payload_too_large":
+                        with runtime.shield._lock:
+                            runtime.shield.stats["total_requests"] += 1
+                            runtime.shield.stats["payload_too_large"] += 1
+                            runtime.shield.stats["blocked"] += 1
+                        resp_body = json.dumps(
+                            {
+                                "error": "Request body exceeds Guardian max_body_bytes limit",
+                                "code": "PAYLOAD_TOO_LARGE",
+                                "max_body_bytes": runtime.policy.max_body_bytes,
+                            }
+                        ).encode("utf-8")
+                        self.send_response(413)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("X-Guardian-Action", "payload_too_large")
+                        self.send_header("Content-Length", str(len(resp_body)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(resp_body)
+                        return
+                    resp_body = json.dumps({"error": "Invalid Content-Length header", "code": "BAD_REQUEST"}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp_body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(resp_body)
+                    return
+
+                peer_ip = self.client_address[0]
+                client_ip, from_trusted = runtime.policy.resolve_client_ip(peer_ip, headers)
                 status, resp_headers, resp_body = runtime.shield.handle_request(
-                    self.command, self.path, headers, body, client_ip
+                    self.command, self.path, headers, body or b"", client_ip, from_trusted_proxy=from_trusted
                 )
                 self.send_response(status)
                 for k, v in resp_headers.items():
@@ -131,12 +271,35 @@ class GuardianRuntime:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
 
-            def _read_json(self) -> Dict[str, Any]:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                if length <= 0:
-                    return {}
-                raw = self.rfile.read(length).decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {}
+            def _require_auth(self, is_browser_page: bool = False) -> bool:
+                if not runtime.control_token:
+                    return True
+                headers = {k: v for k, v in self.headers.items()}
+                if _check_control_auth(headers, runtime.control_token):
+                    return True
+                payload = json.dumps(
+                    {"error": "Control Plane authentication required", "code": "CONTROL_AUTH_REQUIRED"}
+                ).encode("utf-8")
+                self.send_response(401)
+                if is_browser_page:
+                    self.send_header("WWW-Authenticate", 'Basic realm="Guardian Control Plane"')
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+                return False
+
+            def _read_json(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+                headers = {k: v for k, v in self.headers.items()}
+                max_ctrl = min(runtime.policy.max_body_bytes, 1_048_576)
+                raw_bytes, err = _read_bounded_body(self.rfile, headers, max_ctrl)
+                if err is not None:
+                    return None, err
+                if not raw_bytes:
+                    return {}, None
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                return (json.loads(raw) if raw.strip() else {}), None
 
             def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
                 data = json.dumps(payload, indent=2).encode("utf-8")
@@ -158,11 +321,15 @@ class GuardianRuntime:
 
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
-                if path in ("/", "/dashboard"):
-                    self._send_html(200, DASHBOARD_HTML)
-                    return
                 if path == "/health":
                     self._send_json(200, {"ok": True, "mode": runtime.policy.mode, "autonomy": runtime.policy.autonomy})
+                    return
+                if path in ("/", "/dashboard"):
+                    if not self._require_auth(is_browser_page=True):
+                        return
+                    self._send_html(200, DASHBOARD_HTML)
+                    return
+                if not self._require_auth(is_browser_page=False):
                     return
                 if path == "/api/v1/status":
                     self._send_json(
@@ -176,6 +343,11 @@ class GuardianRuntime:
                             "cards_count": len(runtime.police.cards),
                             "events_count": len(runtime.police.events),
                             "autobot": runtime.autobot.status_snapshot(),
+                            "hardening": {
+                                "trusted_proxies": list(runtime.policy.trusted_proxies),
+                                "max_body_bytes": runtime.policy.max_body_bytes,
+                                "control_auth_enabled": bool(runtime.control_token),
+                            },
                         },
                     )
                     return
@@ -210,8 +382,16 @@ class GuardianRuntime:
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
+                if not self._require_auth(is_browser_page=False):
+                    return
                 try:
-                    data = self._read_json()
+                    data, err = self._read_json()
+                    if err == "payload_too_large":
+                        self._send_json(413, {"error": "Control API body too large", "code": "PAYLOAD_TOO_LARGE"})
+                        return
+                    if err is not None or data is None:
+                        self._send_json(400, {"error": "Invalid Content-Length", "code": "BAD_REQUEST"})
+                        return
 
                     # --- Policy & Mode controls ---
                     if path == "/api/v1/policy/mode":

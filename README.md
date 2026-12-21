@@ -64,7 +64,7 @@ Guardian Suite menggunakan arsitektur **Dual-Speed Defense (2 Otak)** agar jalur
 
 | Modul | File | Kemampuan Nyata Saat Ini |
 | :--- | :--- | :--- |
-| **1. Guardian Shield** | [guardian_core/shield.py](guardian_core/shield.py) | Reverse proxy lintas bahasa (tanpa ubah kode app), Virtual Patching dengan *recursive URL unquote*, Canary Routes & Honeytokens, Counter-AI Decoy Labyrinth (tarpit yang menghasilkan endpoint umpan dinamis + honeytoken), Endpoint Baseline Learner, Fast-Path Zero-Day Anomaly Scorer, Session Freeze, Soft Read-Only Quarantine, Endpoint Circuit Breaker (`503` terlokalisasi), dan pengecekan header Mobile App Attestation. |
+| **1. Guardian Shield** | [guardian_core/shield.py](guardian_core/shield.py) | Reverse proxy lintas bahasa (tanpa ubah kode app), Virtual Patching dengan *recursive URL unquote*, Canary Routes & Honeytokens, Counter-AI Decoy Labyrinth (tarpit yang menghasilkan endpoint umpan dinamis + honeytoken), Endpoint Baseline Learner, Fast-Path Zero-Day Anomaly Scorer, Session Freeze (SHA-256 token fingerprint), Soft Read-Only Quarantine, Endpoint Circuit Breaker (`503` terlokalisasi), Mobile App Attestation, serta Production Hardening (`trusted_proxies` anti-spoof XFF/actor & `max_body_bytes` anti-OOM `413`). |
 | **2. Guardian Sparring** | [guardian_core/sparring.py](guardian_core/sparring.py) | Merekam traffic latihan, deteksi celah berbasis *negative control* (SQLi, Path Traversal, XSS, CMDi, Auth Bypass pada route sensitif, IDOR bulk enumeration), Co-Evolution dengan Autobot untuk payload bermutasi, kompilasi otomatis ke `policy.json`, serta **Replay Proof-of-Fix** otomatis. |
 | **3. Police Advisor** | [guardian_core/police.py](guardian_core/police.py) | Korelasi event lintas Shield / Thin SDK / Server Sensor, pemetaan MITRE ATT&CK, estimasi *blast radius*, **Decision Card 2 bahasa** (*Bahasa Pemilik* & *Teknis/Bukti*), 3 tier aksi containment 1-klik, dan *auto-enrichment* dari hasil analisis Autobot. |
 | **4. Autobot AI Brain** | [guardian_core/autobot.py](guardian_core/autobot.py) | Worker *async* background dengan **Offline Statistical Mutation Learner** bawaan (mendeteksi obfuscated SQLi `/*!50000UNION*/`, SSTI `{{...}}`, NoSQL `$ne/$gt`, XXE, Prototype Pollution, double-encoded LFI, GraphQL introspection, CRLF smuggling, serta *response-size spike*) dan klien opsional **Ollama / OpenAI-compatible / Gemini REST**. Dilengkapi guardrail: isolasi `<UNTRUSTED_TELEMETRY_DATA>`, validator anti-ReDoS & anti-overbroad regex, **self-test anti-false-positive (wajib 0 FP)**, Shadow Mode, serta 1-klik **Promote & Rollback**. |
@@ -88,10 +88,11 @@ Pengujian dilakukan langsung pada server live lokal (`examples/demo_app.py` di `
 ### 2. Hasil Automated Test Suite (`unittest`)
 
 Perintah: `python3.15 -m unittest discover -s tests -v`
-- **Hasil:** **13/13 tests PASSED (`OK`) dalam 5.66 detik**, mencakup:
+- **Hasil:** **19/19 tests PASSED (`OK`)**, mencakup:
   - [tests/test_guardian_unit.py](tests/test_guardian_unit.py) (3 unit tests: sparring, police containment, canary/honeytoken/SDK)
   - [tests/test_guardian_e2e.py](tests/test_guardian_e2e.py) (4 live HTTP E2E tests termasuk eksekusi live [tests/test_php_sdk.php](tests/test_php_sdk.php) via PHP CLI)
   - [tests/test_autobot.py](tests/test_autobot.py) (6 unit + E2E tests: validasi anti-ReDoS & anti-FP, auto-learning obfuscated SQLi/NoSQL/SSTI, isolasi prompt injection + penolakan regex `.*` dari mock LLM, Shadow → Promote → Rollback, Decoy Labyrinth, dan Sparring Co-Evolution)
+  - [tests/test_hardening.py](tests/test_hardening.py) (6 unit + live HTTP E2E tests: `trusted_proxies` CIDR & right-most XFF anti-spoofing, stripping `X-Guardian-Actor`/`X-User-Id` + deterministic SHA-256 fingerprint, Control Plane `:9090` Bearer/Header/Basic Auth + SDK fail-open, dan `413 Payload Too Large` untuk `Content-Length` maupun `Transfer-Encoding: chunked`)
 
 ### 3. Screenshot Dashboard Live
 
@@ -133,13 +134,16 @@ Ada 2 tingkat integrasi yang bisa kamu pilih sesuai kebutuhan:
 # Opsional: jalankan demo app lokal di :3000 untuk mencoba
 python3 examples/demo_app.py
 
-# Jalankan Guardian Shield (:8080) di depan aplikasi kamu (:3000)
+# Jalankan Guardian Shield (:8080) di depan aplikasi kamu (:3000) dengan hardening produksi
 python3 -m guardian_core serve \
   --upstream http://127.0.0.1:3000 \
   --shield-port 8080 \
   --control-port 9090 \
   --mode guard \
   --autonomy guarded \
+  --trusted-proxies "127.0.0.1,::1" \
+  --max-body-bytes 1048576 \
+  --control-token "ganti-dengan-token-rahasia" \
   --policy ./policy.json
 ```
 - **Traffic publik** diarahkan ke `http://127.0.0.1:8080` (Guardian Shield → diteruskan ke upstream `:3000`).
@@ -174,6 +178,9 @@ server {
 | `GUARDIAN_MODE` | `guard` | `sparring` (rekam staging) atau `guard` (proteksi aktif) |
 | `GUARDIAN_AUTONOMY` | `guarded` | `advisory` (lapor saja), `guarded` (1-klik approve + rule teruji), `active_police` (auto containment & tarpit) |
 | `GUARDIAN_POLICY_PATH` | `./policy.json` | File persistensi rule & baseline |
+| `GUARDIAN_TRUSTED_PROXIES` | `127.0.0.1,::1` | Daftar IP/CIDR proxy tepercaya (mis. `127.0.0.1,10.0.0.0/8`) yang boleh meneruskan `X-Forwarded-For` & `X-Guardian-Actor` (isi `""` untuk tidak percaya header siapa pun) |
+| `GUARDIAN_MAX_BODY_BYTES` | `1048576` (1 MiB) | Batas ukuran body HTTP maksimum (melebihi batas → `413 Payload Too Large` sebelum dibaca ke RAM) |
+| `GUARDIAN_CONTROL_TOKEN` | `""` | Secret token untuk mengunci Dashboard & Control API `:9090` (mendukung `Authorization: Bearer`, `X-Guardian-Token`, dan browser Basic Auth) |
 | `GUARDIAN_LLM_PROVIDER` | *(offline)* | `openai_compatible` (Ollama/vLLM/OpenAI) atau `gemini` |
 | `GUARDIAN_LLM_URL` | `""` | Endpoint chat completions (mis. `http://127.0.0.1:11434/v1/chat/completions`) |
 | `GUARDIAN_LLM_MODEL` | `""` | Nama model (mis. `llama3.1`, `gemini-2.5-flash`) |
@@ -299,7 +306,7 @@ if !res.Allowed {
 }
 ```
 
-> **Tip Actor Tracking:** Untuk akurasi *Session Freeze* per-user di Shield Proxy, aplikasi/gateway dapat meneruskan header `Authorization: Bearer ...` atau `X-Guardian-Actor: <user_id>`.
+> **Tip Control Auth & Actor Tracking:** Jika `--control-token` / `GUARDIAN_CONTROL_TOKEN` diaktifkan di `:9090`, kirimkan token tersebut via `api_token="..."` (Python), `apiToken: "..."` (Node), parameter ke-3 `GuardianClient($url, 0.25, $token)` (PHP), atau `NewClient(url).WithToken(token)` (Go). Header `X-Guardian-Actor` hanya dipercaya jika berasal dari IP di `GUARDIAN_TRUSTED_PROXIES`; dari client luar, header tersebut otomatis dihapus (*stripped*) dan identitas sesi diambil dari `Authorization: Bearer` (fingerprint `SHA-256`) atau IP peer asli.
 
 ---
 

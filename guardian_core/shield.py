@@ -100,6 +100,8 @@ class ShieldEngine:
             "sparring_recorded": 0,
             "anomalies_detected": 0,
             "labyrinth_decoys": 0,
+            "payload_too_large": 0,
+            "spoof_headers_stripped": 0,
         }
         # Behavioral sliding windows
         self._ip_errors: Dict[str, Deque[Tuple[float, str, int]]] = collections.defaultdict(
@@ -142,18 +144,25 @@ class ShieldEngine:
         with self._lock:
             return [e.to_dict() for e in list(self.evidence_log)[-limit:]][::-1]
 
-    def extract_actor(self, headers: Dict[str, str], client_ip: str) -> str:
-        for k, v in headers.items():
-            kl = k.lower()
-            if kl in ("x-guardian-actor", "x-user-id"):
-                return v.strip()
+    def extract_actor(
+        self,
+        headers: Dict[str, str],
+        client_ip: str,
+        from_trusted_proxy: bool = True,
+    ) -> str:
+        if from_trusted_proxy:
+            for k, v in headers.items():
+                kl = k.lower()
+                if kl in ("x-guardian-actor", "x-user-id") and v.strip():
+                    return v.strip()
         auth = headers.get("Authorization") or headers.get("authorization") or ""
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
-            # Support demo tokens formatted as "token-userA" or opaque hash
+            # Support demo tokens formatted as "user_*" / "tok_*" or deterministic sha256 fingerprint
             if tok.startswith("user_") or tok.startswith("tok_"):
                 return tok
-            return f"tok_{abs(hash(tok)) % 100000}"
+            digest = hashlib.sha256(tok.encode("utf-8", errors="replace")).hexdigest()[:12]
+            return f"tok_{digest}"
         return f"ip:{client_ip}"
 
     def _emit_event(
@@ -200,6 +209,7 @@ class ShieldEngine:
         headers: Dict[str, str],
         body: bytes,
         client_ip: str,
+        from_trusted_proxy: bool = True,
     ) -> Tuple[int, Dict[str, str], bytes]:
         """Process a single HTTP request through Shield -> (optional) Upstream -> Post-Checks."""
         started = time.perf_counter()
@@ -207,11 +217,40 @@ class ShieldEngine:
         path = parsed.path or "/"
         query = parsed.query or ""
         decoded_query = urllib.parse.unquote(query)
-        body_text = body.decode("utf-8", errors="replace") if body else ""
-        actor_id = self.extract_actor(headers, client_ip)
 
         with self._lock:
             self.stats["total_requests"] += 1
+
+        # ------------------------------------------------------------------
+        # 0. MAX BODY SIZE GUARDRAIL (Anti-OOM / Anti-DoS)
+        # ------------------------------------------------------------------
+        if body and len(body) > self.policy.max_body_bytes:
+            with self._lock:
+                self.stats["payload_too_large"] += 1
+                self.stats["blocked"] += 1
+            msg = json.dumps(
+                {
+                    "error": "Request body exceeds Guardian max_body_bytes limit",
+                    "code": "PAYLOAD_TOO_LARGE",
+                    "max_body_bytes": self.policy.max_body_bytes,
+                }
+            ).encode("utf-8")
+            return 413, {"Content-Type": "application/json", "X-Guardian-Action": "payload_too_large"}, msg
+
+        # Strip spoofable internal actor headers when request did NOT arrive from a trusted proxy
+        effective_headers = dict(headers)
+        if not from_trusted_proxy:
+            stripped = False
+            for k in list(effective_headers.keys()):
+                if k.lower() in ("x-guardian-actor", "x-user-id"):
+                    del effective_headers[k]
+                    stripped = True
+            if stripped:
+                with self._lock:
+                    self.stats["spoof_headers_stripped"] += 1
+
+        body_text = body.decode("utf-8", errors="replace") if body else ""
+        actor_id = self.extract_actor(effective_headers, client_ip, from_trusted_proxy=from_trusted_proxy)
 
         mode = self.policy.mode
         autonomy = self.policy.autonomy
@@ -424,7 +463,7 @@ class ShieldEngine:
         # ------------------------------------------------------------------
         # 4. FORWARD TO UPSTREAM APPLICATION (Any Language / Framework)
         # ------------------------------------------------------------------
-        status_code, resp_headers, resp_body = self._forward_upstream(method, raw_path, headers, body)
+        status_code, resp_headers, resp_body = self._forward_upstream(method, raw_path, effective_headers, body)
         resp_text = resp_body.decode("utf-8", errors="replace") if resp_body else ""
 
         # ------------------------------------------------------------------

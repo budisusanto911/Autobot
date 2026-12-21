@@ -11,15 +11,24 @@ import urllib.request
 from .server import GuardianRuntime
 
 
-def _post_json(url: str, payload: dict) -> dict:
+def _auth_headers(token: str = "") -> dict:
+    hdrs: dict = {}
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    return hdrs
+
+
+def _post_json(url: str, payload: dict, token: str = "") -> dict:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    hdrs = {"Content-Type": "application/json", **_auth_headers(token)}
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
     with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _get_json(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=10) as resp:
+def _get_json(url: str, token: str = "") -> dict:
+    req = urllib.request.Request(url, headers=_auth_headers(token), method="GET")
+    with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -43,23 +52,33 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--llm-url", default=os.environ.get("GUARDIAN_LLM_URL", ""), help="OpenAI-compatible chat completions URL (e.g. http://127.0.0.1:11434/v1/chat/completions)")
     p_serve.add_argument("--llm-model", default=os.environ.get("GUARDIAN_LLM_MODEL", ""), help="LLM model name (e.g. llama3.1, gemini-2.5-flash)")
     p_serve.add_argument("--autobot-shadow", action="store_true", help="Deploy newly learned Autobot AI rules in Shadow/Monitor mode first")
+    p_serve.add_argument("--trusted-proxies", default=None, help="Comma-separated trusted proxy IPs/CIDRs allowed to set X-Forwarded-For & X-Guardian-Actor (default: 127.0.0.1,::1; pass '' to trust none)")
+    p_serve.add_argument("--max-body-bytes", type=int, default=None, help="Max allowed HTTP request body size in bytes (default: 1048576 = 1 MiB)")
+    p_serve.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""), help="Protect Dashboard & Control API (:9090) with Bearer / Basic Auth token")
 
     p_compile = sub.add_parser("compile", help="Compile recorded sparring session into Learned Immunity Policy")
     p_compile.add_argument("--control", default="http://127.0.0.1:9090")
+    p_compile.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
     p_compile.add_argument("--stay-sparring", action="store_true")
 
     p_verify = sub.add_parser("verify", help="Run Closed-Loop Replay Proof-of-Fix against Shield")
     p_verify.add_argument("--control", default="http://127.0.0.1:9090")
+    p_verify.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
 
     p_status = sub.add_parser("status", help="Inspect Guardian runtime status & active policy")
     p_status.add_argument("--control", default="http://127.0.0.1:9090")
+    p_status.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
 
     p_autobot = sub.add_parser("autobot", help="Inspect Autobot AI Brain learned baselines & insights")
     p_autobot.add_argument("--control", default="http://127.0.0.1:9090")
+    p_autobot.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
 
     args = parser.parse_args(argv)
 
     if args.command == "serve":
+        tp_list = None
+        if args.trusted_proxies is not None:
+            tp_list = [p.strip() for p in args.trusted_proxies.split(",") if p.strip()]
         rt = GuardianRuntime(
             upstream_url=args.upstream,
             policy_path=args.policy,
@@ -73,13 +92,17 @@ def main(argv: list[str] | None = None) -> int:
             llm_url=args.llm_url or None,
             llm_model=args.llm_model or None,
             autobot_shadow_mode=True if args.autobot_shadow else None,
+            trusted_proxies=tp_list,
+            max_body_bytes=args.max_body_bytes,
+            control_token=args.control_token or None,
         )
         sp, cp = rt.start(blocking=False)
         print(f"🛡️  Guardian Suite + 🤖 Autobot AI Brain running!")
         print(f"   ├─ Shield Proxy  : http://{args.shield_host}:{sp}  -->  {args.upstream}")
-        print(f"   ├─ Dashboard/API : http://{args.control_host}:{cp}")
+        print(f"   ├─ Dashboard/API : http://{args.control_host}:{cp} (auth={'ON' if rt.control_token else 'OFF'})")
         print(f"   ├─ Mode / Auto   : {rt.policy.mode.upper()} / {rt.policy.autonomy.upper()}")
         print(f"   ├─ Autobot Brain : {rt.autobot.engine_label()} (shadow={rt.policy.autobot_shadow_mode}, labyrinth={rt.policy.autobot_decoy_labyrinth})")
+        print(f"   ├─ Hardening     : trusted_proxies={rt.policy.trusted_proxies}, max_body={rt.policy.max_body_bytes}B")
         print(f"   └─ Policy File   : {args.policy}")
         try:
             for t in rt._threads:
@@ -90,22 +113,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "compile":
-        res = _post_json(f"{args.control}/api/v1/sparring/compile", {"switch_to_guard": not args.stay_sparring})
+        res = _post_json(f"{args.control}/api/v1/sparring/compile", {"switch_to_guard": not args.stay_sparring}, token=args.control_token)
         print(json.dumps(res, indent=2))
         return 0
 
     if args.command == "verify":
-        res = _post_json(f"{args.control}/api/v1/sparring/verify", {})
+        res = _post_json(f"{args.control}/api/v1/sparring/verify", {}, token=args.control_token)
         print(json.dumps(res, indent=2))
         return 0 if res.get("all_protected") else 1
 
     if args.command == "status":
-        res = _get_json(f"{args.control}/api/v1/status")
+        res = _get_json(f"{args.control}/api/v1/status", token=args.control_token)
         print(json.dumps(res, indent=2))
         return 0
 
     if args.command == "autobot":
-        res = _get_json(f"{args.control}/api/v1/autobot/status")
+        res = _get_json(f"{args.control}/api/v1/autobot/status", token=args.control_token)
         print(json.dumps(res, indent=2))
         return 0
 
