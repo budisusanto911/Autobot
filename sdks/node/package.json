@@ -1,0 +1,7 @@
+{
+  "name": "@guardian-suite/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.mjs",
+  "description": "Ultra-thin fail-open Node.js SDK for Guardian Suite"
+}

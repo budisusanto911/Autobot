@@ -1,0 +1,67 @@
+// Package guardian provides an ultra-thin, fail-open Go SDK for Guardian Suite.
+package guardian
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type GuardResult struct {
+	Allowed        bool   `json:"allowed"`
+	Violation      bool   `json:"violation"`
+	DecisionCardID string `json:"decision_card_id"`
+	Reason         string `json:"reason"`
+}
+
+type Client struct {
+	CoreURL    string
+	HTTPClient *http.Client
+}
+
+func NewClient(coreURL string) *Client {
+	if coreURL == "" {
+		coreURL = "http://127.0.0.1:9090"
+	}
+	return &Client{
+		CoreURL: strings.TrimRight(coreURL, "/"),
+		HTTPClient: &http.Client{
+			Timeout: 250 * time.Millisecond,
+		},
+	}
+}
+
+func (c *Client) AssertOwner(ctx context.Context, actorID, ownerID, resource, path, method, clientIP string) GuardResult {
+	payload := map[string]string{
+		"actor_id":  actorID,
+		"owner_id":  ownerID,
+		"resource":  resource,
+		"path":      path,
+		"method":    method,
+		"client_ip": clientIP,
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return GuardResult{Allowed: true}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.CoreURL+"/api/v1/ingest/sdk/assert-owner", bytes.NewReader(b))
+	if err != nil {
+		return GuardResult{Allowed: true}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		// Strict Fail-Open
+		return GuardResult{Allowed: true}
+	}
+	defer resp.Body.Close()
+
+	var out GuardResult
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return GuardResult{Allowed: true}
+	}
+	return out
+}

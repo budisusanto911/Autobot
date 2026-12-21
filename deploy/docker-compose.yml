@@ -1,0 +1,16 @@
+services:
+  # Pasang Guardian Sidecar di depan aplikasi bahasa APA SAJA (Node, PHP, Python, Go, Java, .NET)
+  guardian:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8080:8080"   # Public traffic masuk lewat Guardian Shield
+      - "9090:9090"   # Private Police Dashboard & Control API
+    environment:
+      GUARDIAN_UPSTREAM: "http://host.docker.internal:3000"
+      GUARDIAN_MODE: "guard"          # Ubah ke "sparring" saat latihan lawan ARTEX/Decepticon di staging
+      GUARDIAN_AUTONOMY: "guarded"    # "advisory" | "guarded" | "active_police"
+      GUARDIAN_POLICY_PATH: "/data/policy.json"
+    volumes:
+      - ./data:/data

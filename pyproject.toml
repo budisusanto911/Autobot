@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "guardian-suite"
+version = "0.1.0"
+description = "Language-Agnostic 3-in-1 Adaptive Security Library: Shield, ARTEX/Decepticon Sparring Partner, & Police Containment Advisor"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+guardian = "guardian_core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["guardian_core*", "sdks.python*"]

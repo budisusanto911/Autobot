@@ -1,0 +1,116 @@
+"""CLI entrypoint for Guardian Suite (`serve`, `compile`, `verify`, `status`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.request
+
+from .server import GuardianRuntime
+
+
+def _post_json(url: str, payload: dict) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _get_json(url: str) -> dict:
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="guardian",
+        description="Guardian Suite — Language-Agnostic 3-in-1 Shield, Sparring Partner (ARTEX/Decepticon), & Police Advisor",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Run Guardian Shield Proxy + Police Control Dashboard")
+    p_serve.add_argument("--upstream", default=os.environ.get("GUARDIAN_UPSTREAM", "http://127.0.0.1:3000"))
+    p_serve.add_argument("--shield-host", default=os.environ.get("GUARDIAN_SHIELD_HOST", "127.0.0.1"))
+    p_serve.add_argument("--shield-port", type=int, default=int(os.environ.get("GUARDIAN_SHIELD_PORT", "8080")))
+    p_serve.add_argument("--control-host", default=os.environ.get("GUARDIAN_CONTROL_HOST", "127.0.0.1"))
+    p_serve.add_argument("--control-port", type=int, default=int(os.environ.get("GUARDIAN_CONTROL_PORT", "9090")))
+    p_serve.add_argument("--policy", default=os.environ.get("GUARDIAN_POLICY_PATH", "./policy.json"))
+    p_serve.add_argument("--mode", choices=["guard", "sparring"], default=os.environ.get("GUARDIAN_MODE", "guard"))
+    p_serve.add_argument("--autonomy", choices=["advisory", "guarded", "active_police"], default=os.environ.get("GUARDIAN_AUTONOMY", "guarded"))
+    p_serve.add_argument("--llm-provider", default=os.environ.get("GUARDIAN_LLM_PROVIDER", ""), help="LLM provider: openai_compatible (Ollama/vLLM/OpenAI) | gemini | offline_statistical")
+    p_serve.add_argument("--llm-url", default=os.environ.get("GUARDIAN_LLM_URL", ""), help="OpenAI-compatible chat completions URL (e.g. http://127.0.0.1:11434/v1/chat/completions)")
+    p_serve.add_argument("--llm-model", default=os.environ.get("GUARDIAN_LLM_MODEL", ""), help="LLM model name (e.g. llama3.1, gemini-2.5-flash)")
+    p_serve.add_argument("--autobot-shadow", action="store_true", help="Deploy newly learned Autobot AI rules in Shadow/Monitor mode first")
+
+    p_compile = sub.add_parser("compile", help="Compile recorded sparring session into Learned Immunity Policy")
+    p_compile.add_argument("--control", default="http://127.0.0.1:9090")
+    p_compile.add_argument("--stay-sparring", action="store_true")
+
+    p_verify = sub.add_parser("verify", help="Run Closed-Loop Replay Proof-of-Fix against Shield")
+    p_verify.add_argument("--control", default="http://127.0.0.1:9090")
+
+    p_status = sub.add_parser("status", help="Inspect Guardian runtime status & active policy")
+    p_status.add_argument("--control", default="http://127.0.0.1:9090")
+
+    p_autobot = sub.add_parser("autobot", help="Inspect Autobot AI Brain learned baselines & insights")
+    p_autobot.add_argument("--control", default="http://127.0.0.1:9090")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        rt = GuardianRuntime(
+            upstream_url=args.upstream,
+            policy_path=args.policy,
+            shield_host=args.shield_host,
+            shield_port=args.shield_port,
+            control_host=args.control_host,
+            control_port=args.control_port,
+            mode=args.mode,
+            autonomy=args.autonomy,
+            llm_provider=args.llm_provider or None,
+            llm_url=args.llm_url or None,
+            llm_model=args.llm_model or None,
+            autobot_shadow_mode=True if args.autobot_shadow else None,
+        )
+        sp, cp = rt.start(blocking=False)
+        print(f"🛡️  Guardian Suite + 🤖 Autobot AI Brain running!")
+        print(f"   ├─ Shield Proxy  : http://{args.shield_host}:{sp}  -->  {args.upstream}")
+        print(f"   ├─ Dashboard/API : http://{args.control_host}:{cp}")
+        print(f"   ├─ Mode / Auto   : {rt.policy.mode.upper()} / {rt.policy.autonomy.upper()}")
+        print(f"   ├─ Autobot Brain : {rt.autobot.engine_label()} (shadow={rt.policy.autobot_shadow_mode}, labyrinth={rt.policy.autobot_decoy_labyrinth})")
+        print(f"   └─ Policy File   : {args.policy}")
+        try:
+            for t in rt._threads:
+                t.join()
+        except KeyboardInterrupt:
+            print("\nStopping Guardian Suite...")
+            rt.stop()
+        return 0
+
+    if args.command == "compile":
+        res = _post_json(f"{args.control}/api/v1/sparring/compile", {"switch_to_guard": not args.stay_sparring})
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "verify":
+        res = _post_json(f"{args.control}/api/v1/sparring/verify", {})
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("all_protected") else 1
+
+    if args.command == "status":
+        res = _get_json(f"{args.control}/api/v1/status")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "autobot":
+        res = _get_json(f"{args.control}/api/v1/autobot/status")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
