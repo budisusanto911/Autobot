@@ -18,8 +18,9 @@ from .dashboard import DASHBOARD_HTML
 from .models import VirtualPatchRule, new_id
 from .police import PoliceAdvisor
 from .policy import PolicyStore
-from .shield import ShieldEngine
+from .shield import ATTACK_SIGNATURES, ShieldEngine
 from .sparring import SparringEngine
+from .websocket_guard import is_websocket_upgrade, proxy_websocket_connection
 
 
 def _read_bounded_body(
@@ -210,6 +211,25 @@ class GuardianRuntime:
 
             def _proxy(self) -> None:
                 headers = {k: v for k, v in self.headers.items()}
+                peer_ip = self.client_address[0]
+                client_ip, from_trusted = runtime.policy.resolve_client_ip(peer_ip, headers)
+
+                # RFC 6455 WebSocket upgrade interception (CSWSH + real-time frame inspection)
+                if self.command == "GET" and is_websocket_upgrade(headers):
+                    actor_id = runtime.shield.extract_actor(headers, client_ip, from_trusted_proxy=from_trusted)
+                    proxy_websocket_connection(
+                        self.connection,
+                        self.path,
+                        headers,
+                        client_ip,
+                        actor_id,
+                        from_trusted,
+                        runtime.shield,
+                        ATTACK_SIGNATURES,
+                    )
+                    self.close_connection = True
+                    return
+
                 body, err = _read_bounded_body(self.rfile, headers, runtime.policy.max_body_bytes)
                 if err is not None:
                     if err == "payload_too_large":
@@ -241,8 +261,6 @@ class GuardianRuntime:
                     self.wfile.write(resp_body)
                     return
 
-                peer_ip = self.client_address[0]
-                client_ip, from_trusted = runtime.policy.resolve_client_ip(peer_ip, headers)
                 status, resp_headers, resp_body = runtime.shield.handle_request(
                     self.command, self.path, headers, body or b"", client_ip, from_trusted_proxy=from_trusted
                 )

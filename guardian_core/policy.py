@@ -64,6 +64,24 @@ class PolicyStore:
         self.trusted_proxies: List[str] = list(DEFAULT_TRUSTED_PROXIES)
         self.max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
 
+        # Browser-Native DOM & Fetch Metadata Enforcement (MDN / W3C specs)
+        self.browser_security_headers: bool = True
+        self.csp_trusted_types: bool = True
+        self.csp_report_endpoint: str = "/__guardian/csp-report"
+        self.fetch_metadata_enforce: bool = True
+        self.fetch_metadata_allow_paths: List[str] = []
+
+        # RFC 6455 WebSocket Guard settings
+        self.ws_allowed_origins: List[str] = []
+        self.ws_enforce_same_origin: bool = True
+        self.ws_max_frame_bytes: int = 262_144  # 256 KiB
+
+        # Cross-IP / Distributed Attack Detection & Challenge settings
+        self.cross_ip_window_sec: int = 30
+        self.cross_ip_unique_ips_threshold: int = 5
+        self.cross_ip_enum_unique_ids_threshold: int = 6
+        self.cross_ip_challenge_difficulty: int = 3  # leading hex zeros for SHA-256 PoW
+
         # Autobot AI Adaptive Defense settings
         self.autobot_enabled: bool = True
         self.autobot_shadow_mode: bool = False  # When True in guarded mode, new AI rules start in monitor/shadow mode
@@ -78,6 +96,8 @@ class PolicyStore:
         self.frozen_actors: Dict[str, Dict[str, Any]] = {}
         self.readonly_actors: Dict[str, Dict[str, Any]] = {}
         self.circuit_breakers: Dict[str, Dict[str, Any]] = {}  # path_prefix -> meta
+        self.blocked_fingerprints: Dict[str, Dict[str, Any]] = {}  # fp_hash -> meta (cross-IP)
+        self.challenge_routes: Dict[str, Dict[str, Any]] = {}  # path_prefix -> {reason, difficulty, source, at}
 
         if self.policy_path and self.policy_path.exists():
             self.load()
@@ -102,6 +122,18 @@ class PolicyStore:
             if "trusted_proxies" in raw:
                 self.trusted_proxies = list(raw.get("trusted_proxies", []))
             self.max_body_bytes = max(1024, int(raw.get("max_body_bytes", DEFAULT_MAX_BODY_BYTES)))
+            self.browser_security_headers = bool(raw.get("browser_security_headers", True))
+            self.csp_trusted_types = bool(raw.get("csp_trusted_types", True))
+            self.csp_report_endpoint = str(raw.get("csp_report_endpoint", "/__guardian/csp-report"))
+            self.fetch_metadata_enforce = bool(raw.get("fetch_metadata_enforce", True))
+            self.fetch_metadata_allow_paths = list(raw.get("fetch_metadata_allow_paths", []))
+            self.ws_allowed_origins = list(raw.get("ws_allowed_origins", []))
+            self.ws_enforce_same_origin = bool(raw.get("ws_enforce_same_origin", True))
+            self.ws_max_frame_bytes = max(1024, int(raw.get("ws_max_frame_bytes", 262_144)))
+            self.cross_ip_window_sec = int(raw.get("cross_ip_window_sec", 30))
+            self.cross_ip_unique_ips_threshold = int(raw.get("cross_ip_unique_ips_threshold", 5))
+            self.cross_ip_enum_unique_ids_threshold = int(raw.get("cross_ip_enum_unique_ids_threshold", 6))
+            self.cross_ip_challenge_difficulty = max(1, min(6, int(raw.get("cross_ip_challenge_difficulty", 3))))
             self.autobot_enabled = bool(raw.get("autobot_enabled", True))
             self.autobot_shadow_mode = bool(raw.get("autobot_shadow_mode", False))
             self.autobot_decoy_labyrinth = bool(raw.get("autobot_decoy_labyrinth", True))
@@ -116,6 +148,8 @@ class PolicyStore:
             self.frozen_actors = dict(raw.get("frozen_actors", {}))
             self.readonly_actors = dict(raw.get("readonly_actors", {}))
             self.circuit_breakers = dict(raw.get("circuit_breakers", {}))
+            self.blocked_fingerprints = dict(raw.get("blocked_fingerprints", {}))
+            self.challenge_routes = dict(raw.get("challenge_routes", {}))
 
     def save(self) -> None:
         if not self.policy_path:
@@ -143,6 +177,18 @@ class PolicyStore:
                 "mobile_require_attest_paths": list(self.mobile_require_attest_paths),
                 "trusted_proxies": list(self.trusted_proxies),
                 "max_body_bytes": self.max_body_bytes,
+                "browser_security_headers": self.browser_security_headers,
+                "csp_trusted_types": self.csp_trusted_types,
+                "csp_report_endpoint": self.csp_report_endpoint,
+                "fetch_metadata_enforce": self.fetch_metadata_enforce,
+                "fetch_metadata_allow_paths": list(self.fetch_metadata_allow_paths),
+                "ws_allowed_origins": list(self.ws_allowed_origins),
+                "ws_enforce_same_origin": self.ws_enforce_same_origin,
+                "ws_max_frame_bytes": self.ws_max_frame_bytes,
+                "cross_ip_window_sec": self.cross_ip_window_sec,
+                "cross_ip_unique_ips_threshold": self.cross_ip_unique_ips_threshold,
+                "cross_ip_enum_unique_ids_threshold": self.cross_ip_enum_unique_ids_threshold,
+                "cross_ip_challenge_difficulty": self.cross_ip_challenge_difficulty,
                 "autobot_enabled": self.autobot_enabled,
                 "autobot_shadow_mode": self.autobot_shadow_mode,
                 "autobot_decoy_labyrinth": self.autobot_decoy_labyrinth,
@@ -155,6 +201,8 @@ class PolicyStore:
                 "frozen_actors": dict(self.frozen_actors),
                 "readonly_actors": dict(self.readonly_actors),
                 "circuit_breakers": dict(self.circuit_breakers),
+                "blocked_fingerprints": dict(self.blocked_fingerprints),
+                "challenge_routes": dict(self.challenge_routes),
             }
 
     def set_mode(self, mode: str) -> None:
@@ -404,6 +452,59 @@ class PolicyStore:
                 return True
             return False
 
+    def block_fingerprint(self, fp: str, reason: str, source: str = "cross_ip") -> None:
+        with self._lock:
+            self.blocked_fingerprints[fp] = {"reason": reason, "source": source, "at": now_ts()}
+            self.version += 1
+            self.updated_at = now_ts()
+            self.save()
+
+    def unblock_fingerprint(self, fp: str) -> bool:
+        with self._lock:
+            if fp in self.blocked_fingerprints:
+                del self.blocked_fingerprints[fp]
+                self.version += 1
+                self.updated_at = now_ts()
+                self.save()
+                return True
+            return False
+
+    def require_challenge(
+        self,
+        path_prefix: str,
+        reason: str,
+        difficulty: Optional[int] = None,
+        source: str = "cross_ip",
+    ) -> None:
+        with self._lock:
+            diff = self.cross_ip_challenge_difficulty if difficulty is None else max(1, min(6, int(difficulty)))
+            self.challenge_routes[path_prefix] = {
+                "reason": reason,
+                "difficulty": diff,
+                "source": source,
+                "at": now_ts(),
+            }
+            self.version += 1
+            self.updated_at = now_ts()
+            self.save()
+
+    def clear_challenge(self, path_prefix: str) -> bool:
+        with self._lock:
+            if path_prefix in self.challenge_routes:
+                del self.challenge_routes[path_prefix]
+                self.version += 1
+                self.updated_at = now_ts()
+                self.save()
+                return True
+            return False
+
+    def match_challenge_route(self, path: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+        with self._lock:
+            for prefix, meta in self.challenge_routes.items():
+                if path == prefix or path.startswith(prefix.rstrip("/") + "/"):
+                    return prefix, meta
+            return None
+
     def match_canary(self, path: str) -> Optional[str]:
         with self._lock:
             norm = path.rstrip("/") or "/"
@@ -452,6 +553,8 @@ class PolicyStore:
             self.frozen_actors.clear()
             self.readonly_actors.clear()
             self.circuit_breakers.clear()
+            self.blocked_fingerprints.clear()
+            self.challenge_routes.clear()
             self.version += 1
             self.updated_at = now_ts()
             self.save()
