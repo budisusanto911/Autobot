@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import json
 import os
 import re
@@ -83,6 +84,8 @@ class PolicyStore:
         self.cross_ip_challenge_difficulty: int = 3  # leading hex zeros for SHA-256 PoW
 
         # Autobot AI Adaptive Defense settings
+        self.autobot_feedback: Dict[str, str] = {}
+        self.routing_weights: Dict[str, float] = {}
         self.autobot_enabled: bool = True
         self.autobot_shadow_mode: bool = False  # When True in guarded mode, new AI rules start in monitor/shadow mode
         self.autobot_decoy_labyrinth: bool = True  # Counter-AI deception labyrinth for tarpitted agents
@@ -134,6 +137,8 @@ class PolicyStore:
             self.cross_ip_unique_ips_threshold = int(raw.get("cross_ip_unique_ips_threshold", 5))
             self.cross_ip_enum_unique_ids_threshold = int(raw.get("cross_ip_enum_unique_ids_threshold", 6))
             self.cross_ip_challenge_difficulty = max(1, min(6, int(raw.get("cross_ip_challenge_difficulty", 3))))
+            self.autobot_feedback = dict(raw.get("autobot_feedback", {}))
+            self.routing_weights = dict(raw.get("routing_weights", {}))
             self.autobot_enabled = bool(raw.get("autobot_enabled", True))
             self.autobot_shadow_mode = bool(raw.get("autobot_shadow_mode", False))
             self.autobot_decoy_labyrinth = bool(raw.get("autobot_decoy_labyrinth", True))
@@ -189,6 +194,8 @@ class PolicyStore:
                 "cross_ip_unique_ips_threshold": self.cross_ip_unique_ips_threshold,
                 "cross_ip_enum_unique_ids_threshold": self.cross_ip_enum_unique_ids_threshold,
                 "cross_ip_challenge_difficulty": self.cross_ip_challenge_difficulty,
+                "autobot_feedback": dict(self.autobot_feedback),
+                "routing_weights": dict(self.routing_weights),
                 "autobot_enabled": self.autobot_enabled,
                 "autobot_shadow_mode": self.autobot_shadow_mode,
                 "autobot_decoy_labyrinth": self.autobot_decoy_labyrinth,
@@ -229,6 +236,8 @@ class PolicyStore:
             for existing in self.virtual_patches:
                 if (
                     existing.path_pattern == rule.path_pattern
+                    and set(existing.methods) == set(rule.methods)
+                    and existing.max_requests_per_min == rule.max_requests_per_min
                     and existing.block_regex == rule.block_regex
                     and existing.require_owner_match == rule.require_owner_match
                     and existing.require_header == rule.require_header
@@ -267,13 +276,51 @@ class PolicyStore:
             for rule in self.virtual_patches:
                 if rule.id == rule_id:
                     rule.enabled = True
-                    rule.shadow = False
+                    rule.shadow = action == "monitor"
                     rule.action = action
                     self.version += 1
                     self.updated_at = now_ts()
                     self.save()
                     return rule
             return None
+
+    def is_disputed(self, key: str) -> bool:
+        with self._lock:
+            return self.autobot_feedback.get(key) == "false_positive"
+
+    def needs_review(self, endpoint: str) -> bool:
+        with self._lock:
+            return self.routing_weights.get(endpoint, 0.0) > 0
+
+    def feedback_summary(self) -> dict:
+        with self._lock:
+            labels = list(self.autobot_feedback.values())
+            return {"labeled_rules": len(labels), "false_positive": labels.count("false_positive"),
+                    "escalated_endpoints": sum(w > 0 for w in self.routing_weights.values())}
+
+    def record_feedback(self, key: str, endpoint: str, label: str, rule_id: str) -> bool:
+        """Learn an endpoint review preference. A weight can request more review, never authorize a block."""
+        with self._lock:
+            old = self.autobot_feedback.get(key)
+            if not old and len(self.autobot_feedback) >= 2000:
+                raise ValueError("Feedback limit reached. Review stored policy before adding labels.")
+            if old != label:
+                # One logistic weight per method + normalized path. Repeated votes are idempotent.
+                w = self.routing_weights.get(endpoint, 0.0)
+                target = int(label == "false_positive")
+                self.routing_weights[endpoint] = max(-4, min(4, w + target - 1 / (1 + math.exp(-w))))
+                self.autobot_feedback[key] = label
+            paused = False
+            if label == "false_positive":
+                for rule in self.virtual_patches:
+                    if rule.id == rule_id and rule.source == "autobot":
+                        rule.action, rule.shadow = "monitor", True
+                        paused = True
+            if old != label or paused:
+                self.version += 1
+                self.updated_at = now_ts()
+                self.save()
+            return paused
 
     def set_autobot_config(
         self,

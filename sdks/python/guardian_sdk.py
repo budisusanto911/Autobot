@@ -15,6 +15,7 @@ class GuardResult:
     violation: bool
     decision_card_id: str = ""
     reason: str = ""
+    checked: bool = False
 
 
 class GuardianClient:
@@ -64,6 +65,8 @@ class GuardianClient:
         client_ip: str = "127.0.0.1",
     ) -> GuardResult:
         """Verify resource ownership and immediately alert Police Advisor on IDOR violation."""
+        if actor_id is None or owner_id is None:
+            return GuardResult(True, False, reason="invalid_identity")
         res = self._post(
             "/api/v1/ingest/sdk/assert-owner",
             {
@@ -75,10 +78,11 @@ class GuardianClient:
                 "client_ip": client_ip,
             },
         )
-        if not res:
-            return GuardResult(allowed=True, violation=False)
+        if not isinstance(res, dict) or not all(isinstance(res.get(k), bool) for k in ("allowed", "violation")):
+            return GuardResult(allowed=True, violation=False, reason="guardian_unavailable_or_invalid")
         return GuardResult(
-            allowed=bool(res.get("allowed", True)),
+            checked=True,
+            allowed=res["allowed"],
             violation=bool(res.get("violation", False)),
             decision_card_id=str(res.get("decision_card_id", "")),
             reason=str(res.get("reason", "")),

@@ -6,14 +6,26 @@ services:
       dockerfile: deploy/Dockerfile
     ports:
       - "8080:8080"   # Public traffic masuk lewat Guardian Shield
-      - "9090:9090"   # Private Police Dashboard & Control API
+      - "127.0.0.1:9090:9090"   # Private Police Dashboard & Control API
     environment:
       GUARDIAN_UPSTREAM: "http://host.docker.internal:3000"
       GUARDIAN_MODE: "guard"          # Ubah ke "sparring" saat latihan lawan ARTEX/Decepticon di staging
       GUARDIAN_AUTONOMY: "guarded"    # "advisory" | "guarded" | "active_police"
       GUARDIAN_POLICY_PATH: "/data/policy.json"
-      GUARDIAN_TRUSTED_PROXIES: "127.0.0.1,::1,172.16.0.0/12" # Hanya proxy/load balancer ini yang boleh set X-Forwarded-For & X-Guardian-Actor
-      GUARDIAN_MAX_BODY_BYTES: "1048576"                      # Batas 1 MiB anti-OOM (413 Payload Too Large)
+      GUARDIAN_TRUSTED_PROXIES: "${GUARDIAN_TRUSTED_PROXIES:-}" # Hanya proxy/load balancer ini yang boleh set X-Forwarded-For & X-Guardian-Actor
+      GUARDIAN_MAX_BODY_BYTES: "1048576"                      # Batas body request 1 MiB (413 Payload Too Large)
       GUARDIAN_CONTROL_TOKEN: "${GUARDIAN_CONTROL_TOKEN:-}"   # Isi secret token di production untuk kunci Dashboard & Control API (:9090)
+      GUARDIAN_LLM_PROVIDER: "${GUARDIAN_LLM_PROVIDER:-}"
+      GUARDIAN_LLM_URL: "${GUARDIAN_LLM_URL:-}"
+      GUARDIAN_LLM_MODEL: "${GUARDIAN_LLM_MODEL:-}"
+      GUARDIAN_LLM_MODELS: "${GUARDIAN_LLM_MODELS:-}"
+      GUARDIAN_LLM_REASONING: "${GUARDIAN_LLM_REASONING:-}"
+      GUARDIAN_LLM_FALLBACK: "${GUARDIAN_LLM_FALLBACK:-}"
+      GUARDIAN_LLM_REVIEWER: "${GUARDIAN_LLM_REVIEWER:-}"
+      GUARDIAN_LLM_API_KEY: "${GUARDIAN_LLM_API_KEY:-}"
+      GUARDIAN_GEMINI_API_KEY: "${GUARDIAN_GEMINI_API_KEY:-}"
+      GUARDIAN_LLM_THRESHOLD: "${GUARDIAN_LLM_THRESHOLD:-80}"
+      GUARDIAN_LLM_TIMEOUT: "${GUARDIAN_LLM_TIMEOUT:-12}"
+      GUARDIAN_AI_WORKERS: "${GUARDIAN_AI_WORKERS:-1}"
     volumes:
       - ./data:/data

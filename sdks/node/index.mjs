@@ -33,9 +33,11 @@ export class GuardianClient {
   }
 
   /**
-   * Verify object ownership to catch IDOR with 100% accuracy and notify Guardian Police Advisor.
+   * Compare actor and owner IDs and notify Guardian Police Advisor.
    */
   async assertOwner(actorId, ownerId, { resource = "object", path = "/", method = "GET", clientIp = "127.0.0.1" } = {}) {
+    const fallback = { checked: false, allowed: true, violation: false, decisionCardId: "", reason: "guardian_unavailable_or_invalid" };
+    if (actorId == null || ownerId == null) return { ...fallback, reason: "invalid_identity" };
     const res = await this._post("/api/v1/ingest/sdk/assert-owner", {
       actor_id: String(actorId),
       owner_id: String(ownerId),
@@ -44,9 +46,10 @@ export class GuardianClient {
       method,
       client_ip: clientIp,
     });
-    if (!res) return { allowed: true, violation: false, decisionCardId: "", reason: "" };
+    if (typeof res?.allowed !== "boolean" || typeof res?.violation !== "boolean") return fallback;
     return {
-      allowed: Boolean(res.allowed ?? true),
+      checked: true,
+      allowed: res.allowed,
       violation: Boolean(res.violation ?? false),
       decisionCardId: res.decision_card_id || "",
       reason: res.reason || "",

@@ -9,7 +9,9 @@ import base64
 import hmac
 import json
 import os
+import re
 import threading
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -25,58 +27,60 @@ from .websocket_guard import is_websocket_upgrade, proxy_websocket_connection
 
 def _read_bounded_body(
     rfile: Any,
-    headers: Dict[str, str],
+    headers: HTTPMessage | Dict[str, str],
     max_bytes: int,
 ) -> Tuple[Optional[bytes], Optional[str]]:
-    """Read HTTP request body safely without risking OOM on oversized Content-Length or chunked bodies.
-
-    Returns (body_bytes, None) on success, or (None, error_code) where error_code is
-    "payload_too_large" or "invalid_content_length".
-    """
-    te = ""
-    cl_raw = ""
-    for k, v in headers.items():
-        kl = k.lower()
-        if kl == "transfer-encoding":
-            te = v.lower()
-        elif kl == "content-length":
-            cl_raw = v.strip()
-
-    if "chunked" in te:
-        chunks = bytearray()
-        while True:
-            line = rfile.readline(64)
-            if not line:
-                break
-            size_hex = line.split(b";", 1)[0].strip()
-            try:
-                chunk_size = int(size_hex, 16)
-            except ValueError:
-                return None, "invalid_content_length"
-            if chunk_size == 0:
-                # Consume trailing CRLF
-                rfile.readline(64)
-                break
-            if len(chunks) + chunk_size > max_bytes:
-                return None, "payload_too_large"
-            data = rfile.read(chunk_size)
-            chunks.extend(data)
-            rfile.read(2)  # trailing CRLF after chunk
-        return bytes(chunks), None
-
-    if not cl_raw:
+    """Validate framing before converting the original HTTP headers to a dict."""
+    invalid = (None, "invalid_content_length")
+    framing = [
+        (k.lower(), v.strip(" \t").lower())
+        for k, v in headers.items()
+        if k.lower() in ("content-length", "transfer-encoding")
+    ]
+    if not framing:
         return b"", None
-    try:
-        length = int(cl_raw)
-    except ValueError:
-        return None, "invalid_content_length"
-    if length < 0:
-        return None, "invalid_content_length"
-    if length > max_bytes:
-        return None, "payload_too_large"
-    if length == 0:
-        return b"", None
-    return rfile.read(length), None
+    if len(framing) != 1:
+        return invalid
+
+    name, value = framing[0]
+    if name == "content-length":
+        if not re.fullmatch(r"[0-9]+", value):
+            return invalid
+        digits = value.lstrip("0") or "0"
+        if len(digits) > len(str(max_bytes)) or int(digits) > max_bytes:
+            return None, "payload_too_large"
+        length = int(digits)
+        body = rfile.read(length)
+        return (body, None) if len(body) == length else invalid
+
+    if value != "chunked":
+        return invalid
+    chunks = bytearray()
+    while True:
+        line = rfile.readline(8192)
+        if not line.endswith(b"\r\n"):
+            return invalid
+        size_hex = line[:-2].split(b";", 1)[0].rstrip(b" \t")
+        if not re.fullmatch(rb"[0-9a-fA-F]+", size_hex):
+            return invalid
+        size = int(size_hex, 16)
+        if size == 0:
+            # Ignore trailers, but bound their total size and require the final CRLF.
+            remaining = 8192
+            while remaining:
+                trailer = rfile.readline(remaining)
+                if trailer == b"\r\n":
+                    return bytes(chunks), None
+                if not trailer.endswith(b"\r\n") or b":" not in trailer:
+                    return invalid
+                remaining -= len(trailer)
+            return invalid
+        if size > max_bytes - len(chunks):
+            return None, "payload_too_large"
+        data = rfile.read(size)
+        if len(data) != size or rfile.read(2) != b"\r\n":
+            return invalid
+        chunks.extend(data)
 
 
 def _check_control_auth(headers: Dict[str, str], expected_token: str) -> bool:
@@ -133,6 +137,9 @@ class GuardianRuntime:
         trusted_proxies: Optional[List[str]] = None,
         max_body_bytes: Optional[int] = None,
         control_token: Optional[str] = None,
+        llm_models: Optional[List[str]] = None,
+        ai_workers: Optional[int] = None,
+        llm_timeout: Optional[float] = None,
     ) -> None:
         self.policy = PolicyStore(policy_path=policy_path)
         if not (policy_path and self.policy.policy_path and self.policy.policy_path.exists()):
@@ -166,6 +173,9 @@ class GuardianRuntime:
             llm_url=llm_url,
             llm_model=llm_model,
             llm_api_key=llm_api_key,
+            llm_models=llm_models,
+            workers=ai_workers,
+            llm_timeout=llm_timeout,
         )
         self.sparring = SparringEngine(self.policy, autobot=self.autobot)
 
@@ -201,10 +211,13 @@ class GuardianRuntime:
 
     def start(self, blocking: bool = False) -> Tuple[int, int]:
         """Start both Shield Proxy and Control/Dashboard servers. Returns bound (shield_port, control_port)."""
+        if self._shield_server or self._control_server:
+            raise RuntimeError("Guardian is already running")
         runtime = self
 
         class ShieldHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
@@ -230,7 +243,7 @@ class GuardianRuntime:
                     self.close_connection = True
                     return
 
-                body, err = _read_bounded_body(self.rfile, headers, runtime.policy.max_body_bytes)
+                body, err = _read_bounded_body(self.rfile, self.headers, runtime.policy.max_body_bytes)
                 if err is not None:
                     if err == "payload_too_large":
                         with runtime.shield._lock:
@@ -252,7 +265,7 @@ class GuardianRuntime:
                         self.end_headers()
                         self.wfile.write(resp_body)
                         return
-                    resp_body = json.dumps({"error": "Invalid Content-Length header", "code": "BAD_REQUEST"}).encode("utf-8")
+                    resp_body = json.dumps({"error": "Invalid or incomplete HTTP request body", "code": "BAD_REQUEST"}).encode("utf-8")
                     self.send_response(400)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(resp_body)))
@@ -285,6 +298,7 @@ class GuardianRuntime:
 
         class ControlHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
@@ -309,9 +323,8 @@ class GuardianRuntime:
                 return False
 
             def _read_json(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-                headers = {k: v for k, v in self.headers.items()}
                 max_ctrl = min(runtime.policy.max_body_bytes, 1_048_576)
-                raw_bytes, err = _read_bounded_body(self.rfile, headers, max_ctrl)
+                raw_bytes, err = _read_bounded_body(self.rfile, self.headers, max_ctrl)
                 if err is not None:
                     return None, err
                 if not raw_bytes:
@@ -408,7 +421,7 @@ class GuardianRuntime:
                         self._send_json(413, {"error": "Control API body too large", "code": "PAYLOAD_TOO_LARGE"})
                         return
                     if err is not None or data is None:
-                        self._send_json(400, {"error": "Invalid Content-Length", "code": "BAD_REQUEST"})
+                        self._send_json(400, {"error": "Invalid or incomplete HTTP request body", "code": "BAD_REQUEST"})
                         return
 
                     # --- Policy & Mode controls ---
@@ -470,6 +483,13 @@ class GuardianRuntime:
                         return
 
                     # --- Autobot AI Brain Controls ---
+                    if path == "/api/v1/autobot/models":
+                        routes = runtime.autobot.configure_models(data)
+                        self._send_json(200, {"ok": True, "routing": routes})
+                        return
+                    if path == "/api/v1/autobot/feedback":
+                        self._send_json(200, runtime.autobot.feedback(data["insight_id"], data["label"]))
+                        return
                     if path == "/api/v1/autobot/config":
                         cfg = runtime.policy.set_autobot_config(
                             enabled=data.get("enabled"),
@@ -490,8 +510,8 @@ class GuardianRuntime:
                         self._send_json(200, res)
                         return
                     if path == "/api/v1/autobot/flush":
-                        runtime.autobot.flush(timeout=float(data.get("timeout", 5.0)))
-                        self._send_json(200, {"ok": True, "autobot": runtime.autobot.status_snapshot()})
+                        drained = runtime.autobot.flush(timeout=float(data.get("timeout", 5.0)))
+                        self._send_json(200, {"ok": drained, "timed_out": not drained, "autobot": runtime.autobot.status_snapshot()})
                         return
 
                     # --- Polyglot Thin SDK & Server Sensor Ingest ---
@@ -508,34 +528,38 @@ class GuardianRuntime:
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
 
-        self.autobot.start()
-        self._shield_server = ThreadingHTTPServer((self.shield_host, self.shield_port), ShieldHandler)
-        self._control_server = ThreadingHTTPServer((self.control_host, self.control_port), ControlHandler)
+        # Bind both sockets before starting any background workers.
+        try:
+            self._shield_server = ThreadingHTTPServer((self.shield_host, self.shield_port), ShieldHandler)
+            self._control_server = ThreadingHTTPServer((self.control_host, self.control_port), ControlHandler)
+            self.autobot.start()
+            for server, name in ((self._shield_server, "guardian-shield"),
+                                 (self._control_server, "guardian-control")):
+                thread = threading.Thread(target=server.serve_forever, daemon=True, name=name)
+                thread.start()
+                self._threads.append(thread)
+        except BaseException:
+            self.stop()
+            raise
         self.shield_port = self._shield_server.server_address[1]
         self.control_port = self._control_server.server_address[1]
 
-        t1 = threading.Thread(target=self._shield_server.serve_forever, daemon=True, name="guardian-shield")
-        t2 = threading.Thread(target=self._control_server.serve_forever, daemon=True, name="guardian-control")
-        t1.start()
-        t2.start()
-        self._threads = [t1, t2]
-
         if blocking:
             try:
-                t1.join()
-                t2.join()
+                for thread in self._threads:
+                    thread.join()
             except KeyboardInterrupt:
                 self.stop()
 
         return self.shield_port, self.control_port
 
     def stop(self) -> None:
+        # shutdown() waits forever on a server that never entered serve_forever().
+        for index, server in enumerate((self._shield_server, self._control_server)):
+            if server is not None:
+                if index < len(self._threads):
+                    server.shutdown()
+                server.server_close()
+        self._threads.clear()
+        self._shield_server = self._control_server = None
         self.autobot.stop()
-        if self._shield_server:
-            self._shield_server.shutdown()
-            self._shield_server.server_close()
-            self._shield_server = None
-        if self._control_server:
-            self._control_server.shutdown()
-            self._control_server.server_close()
-            self._control_server = None

@@ -99,7 +99,8 @@ class GuardianSuiteE2ETest(unittest.TestCase):
         )
         self.assertEqual(st_comp, 200)
         comp = json.loads(comp_raw)
-        self.assertGreaterEqual(comp["findings_count"], 3)
+        self.assertEqual(comp["findings_count"], 3)
+        self.assertEqual(len({f["evidence_id"] for f in comp["findings"]}), 3)
         self.assertEqual(comp["active_mode"], "guard")
         self.assertTrue(os.path.exists(self.policy_path))
 
@@ -107,6 +108,7 @@ class GuardianSuiteE2ETest(unittest.TestCase):
         st_ver, _, ver_raw = http_req(self.control_port, "POST", "/api/v1/sparring/verify", body={})
         self.assertEqual(st_ver, 200)
         ver = json.loads(ver_raw)
+        self.assertEqual(ver["protected_count"], 3)
         self.assertTrue(ver["all_protected"], f"Expected all findings protected, got: {ver}")
 
         # Ensure normal legitimate traffic STILL works 100%
@@ -159,7 +161,7 @@ class GuardianSuiteE2ETest(unittest.TestCase):
         cards = json.loads(cards_raw)["cards"]
         self.assertTrue(len(cards) >= 1)
         idor_card = next(c for c in cards if "IDOR" in c["title"] or c["actor_id"] == "user_mallory")
-        self.assertEqual(idor_card["verdict_badge"], "CONFIRMED_INTRUSION")
+        self.assertEqual(idor_card["verdict_badge"], "REVIEW_REQUIRED")
         self.assertGreaterEqual(len(idor_card["options"]), 3)
 
         # Execute Tier 1 Surgical Containment (Freeze ONLY user_mallory)

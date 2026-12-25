@@ -67,7 +67,7 @@ ID_PATH_PATTERN = re.compile(r"^(.+?)/(\d+)(?:/|$)")
 
 
 class ShieldEngine:
-    """Evaluates every incoming HTTP request in fast-path (<2ms) and proxies to upstream."""
+    """Evaluates every incoming HTTP request in the request path and proxies to upstream."""
 
     def __init__(
         self,
@@ -350,7 +350,7 @@ class ShieldEngine:
             )
 
         # ------------------------------------------------------------------
-        # 1. CANARY ROUTE TRAP (Zero False Positive — 100% Attacker Signal)
+        # 1. CANARY ROUTE TRAP
         # ------------------------------------------------------------------
         canary = self.policy.match_canary(path)
         if canary:
@@ -384,7 +384,7 @@ class ShieldEngine:
                 actor_id=actor_id,
                 method=method,
                 path=path,
-                summary=f"Endpoint jebakan (Canary) '{canary}' disentuh — 100% indikasi scanner/pentester/attacker.",
+                summary=f"Endpoint jebakan (Canary) '{canary}' disentuh — periksa sumber akses dan kemungkinan traffic sah.",
                 details={"canary_route": canary, "decoy_token_issued": True, "auto_tarpit": enforce and autonomy != "advisory"},
                 evidence=cap,
             )
@@ -787,7 +787,7 @@ class ShieldEngine:
                     details={"rule_id": rule.id, "rule_name": rule.name, "reason": triggered_reason, "source": rule.source},
                     evidence=cap,
                 )
-                return 403, {"Content-Type": "application/json", "X-Guardian-Action": "virtual_patch_blocked"}, resp
+                return 403, {"Content-Type": "application/json", "X-Guardian-Action": "virtual_patch_blocked", "X-Guardian-Rule-Id": rule.id}, resp
 
         return None
 
@@ -992,7 +992,7 @@ class ShieldEngine:
         ep_key = f"{method.upper()} {normalize_path(path)}"
         matched_static_sig = False
 
-        # 1. Detect raw attack payloads that passed through (no virtual patch yet -> CONFIRMED HOLE!)
+        # 1. Detect raw attack payloads that passed through
         for sig_name, tactic, tech, pattern in ATTACK_SIGNATURES:
             if pattern.search(target_blob):
                 matched_static_sig = True
@@ -1010,7 +1010,7 @@ class ShieldEngine:
                     status_code, resp_headers, resp_text, started, "allow", rule_id=f"sig:{sig_name}",
                 )
                 self._emit_event(
-                    event_type=f"exploit_{sig_name}_succeeded" if confirmed_leak else f"attack_{sig_name}_attempt",
+                    event_type=f"exploit_{sig_name}_suspected" if confirmed_leak else f"attack_{sig_name}_attempt",
                     severity="critical" if confirmed_leak else "high",
                     confidence=96 if confirmed_leak else 82,
                     mitre_tactic=tactic,
@@ -1020,13 +1020,13 @@ class ShieldEngine:
                     method=method,
                     path=path,
                     summary=(
-                        f"TEMBUS! Serangan {sig_name.upper()} ke {path} mengembalikan HTTP {status_code} dengan indikasi kebocoran data."
+                        f"Pola {sig_name.upper()} ke {path} mengembalikan HTTP {status_code} dengan indikasi kebocoran data."
                         if confirmed_leak
                         else f"Percobaan serangan {sig_name.upper()} terdeteksi pada {path} (HTTP {status_code})."
                     ),
                     details={
                         "vuln_type": sig_name,
-                        "confirmed_intrusion": confirmed_leak,
+                        "suspicious_response": confirmed_leak,
                         "status_code": status_code,
                         "response_size": len(resp_text),
                     },
@@ -1069,7 +1069,7 @@ class ShieldEngine:
                 method=method,
                 path=path,
                 summary=(
-                    f"Anomali mutasi/zero-day terdeteksi di {method} {path} (skor {anomaly_score}/100: "
+                    f"Anomali terdeteksi di {method} {path} (skor {anomaly_score}/100: "
                     f"{', '.join(anomaly_reasons)}) — dikirim async ke Otak AI Autobot."
                 ),
                 details={
@@ -1077,7 +1077,7 @@ class ShieldEngine:
                     "anomaly_reasons": anomaly_reasons,
                     "status_code": status_code,
                     "response_size": len(resp_text),
-                    "confirmed_intrusion": "response_size_spike" in anomaly_reasons and status_code == 200,
+                    "suspicious_response": "response_size_spike" in anomaly_reasons and status_code == 200,
                 },
                 evidence=cap,
             )
@@ -1151,14 +1151,14 @@ class ShieldEngine:
                     actor_id=actor_id,
                     method=method,
                     path=path,
-                    summary=f"Attacker kemungkinan SUDAH MASUK! Aktor '{actor_id}' menyedot {len(unique_ids)} objek berbeda di {route_prefix}/:id dalam {self.policy.idor_enum_window_sec}s.",
+                    summary=f"Aktor '{actor_id}' meminta {len(unique_ids)} objek berbeda di {route_prefix}/:id dalam {self.policy.idor_enum_window_sec}s.",
                     details={
                         "route_prefix": route_prefix,
                         "unique_ids_count": len(unique_ids),
                         "sample_ids": unique_ids[:10],
                         "window_sec": self.policy.idor_enum_window_sec,
                         "estimated_rate_per_min": round(len(unique_ids) * (60.0 / max(self.policy.idor_enum_window_sec, 1)), 1),
-                        "confirmed_intrusion": True,
+                        "confirmed_intrusion": False,
                     },
                     evidence=cap,
                 )
@@ -1213,8 +1213,8 @@ class ShieldEngine:
                     method=method,
                     path=path,
                     summary=(
-                        f"Serangan Lintas-IP terdeteksi di {route_prefix}/:id! "
-                        f"{len(dist_ips)} IP berbeda menyedot {len(dist_ids)} objek dalam {self.policy.cross_ip_window_sec}s."
+                        f"Pola lintas IP terdeteksi di {route_prefix}/:id! "
+                        f"{len(dist_ips)} IP berbeda meminta {len(dist_ids)} objek dalam {self.policy.cross_ip_window_sec}s."
                     ),
                     details={
                         "route_prefix": route_prefix,
@@ -1223,7 +1223,7 @@ class ShieldEngine:
                         "dominant_fingerprint": dominant_fp,
                         "dominant_fingerprint_ratio": round(dominant_ratio, 2),
                         "enforced_actions": enforced_actions,
-                        "confirmed_intrusion": True,
+                        "confirmed_intrusion": False,
                     },
                     evidence=cap,
                 )
@@ -1309,7 +1309,7 @@ class ShieldEngine:
             resp_headers = {
                 k: v
                 for k, v in resp.getheaders()
-                if k.lower() not in ("transfer-encoding", "connection", "keep-alive")
+                if k.lower() not in ("transfer-encoding", "connection", "keep-alive", "x-guardian-action", "x-guardian-rule-id")
             }
             return resp.status, resp_headers, resp_body
         except Exception as exc:
@@ -1447,7 +1447,7 @@ class ShieldEngine:
         status_code: int,
         resp_size: int,
     ) -> Tuple[int, List[str]]:
-        """Fast-path (<1ms) anomaly scorer catching mutated/zero-day payloads that evade static regex."""
+        """Anomaly scorer catching mutated/zero-day payloads that evade static regex."""
         score = 0
         reasons: List[str] = []
 

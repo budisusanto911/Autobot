@@ -65,7 +65,11 @@ class PoliceAdvisor:
 
     def ingest_sdk_assertion(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Receive deep app-level context from Thin Polyglot SDKs (Node, Python, PHP, Go)."""
-        actor_id = str(payload.get("actor_id", "unknown"))
+        for field in ("actor_id", "owner_id"):
+            value = payload.get(field)
+            if type(value) not in (str, int) or not str(value).strip():
+                raise ValueError(f"{field} must be a non-empty string or integer")
+        actor_id = str(payload["actor_id"])
         owner_id = str(payload.get("owner_id", ""))
         resource = str(payload.get("resource", "object"))
         path = str(payload.get("path", "/unknown"))
@@ -88,12 +92,12 @@ class PoliceAdvisor:
                 actor_id=actor_id,
                 method=method,
                 path=path,
-                summary=f"PELANGGARAN KEPEMILIKAN DATA (IDOR 100% PASTI): Aktor '{actor_id}' mengakses {resource} milik '{owner_id}' di {path}.",
+                summary=f"SDK melaporkan aktor '{actor_id}' berbeda dari pemilik {resource} '{owner_id}' di {path}.",
                 details={
                     "resource": resource,
                     "actor_id": actor_id,
                     "owner_id": owner_id,
-                    "confirmed_intrusion": True,
+                    "confirmed_intrusion": False,
                 },
             )
             card = self.ingest_event(ev, None)
@@ -127,8 +131,8 @@ class PoliceAdvisor:
             actor_id=f"host:{host}:{proc}",
             method="SYSCALL",
             path=f"host://{host}/{proc}",
-            summary=f"Sensor Server ({host}) mendeteksi aktivitas berbahaya '{rule}': proses `{proc}` menjalankan `{cmd}`.",
-            details={"host": host, "process": proc, "command": cmd, "rule": rule, "confirmed_intrusion": True},
+            summary=f"Sensor Server ({host}) melaporkan aturan '{rule}': proses `{proc}` menjalankan `{cmd}`.",
+            details={"host": host, "process": proc, "command": cmd, "rule": rule, "confirmed_intrusion": False},
         )
         return self.ingest_event(ev, None)
 
@@ -171,11 +175,11 @@ class PoliceAdvisor:
                 enabled=True,
             )
             saved = self.policy.add_virtual_patch(rule)
-            result_msg = f"Virtual Patch '{saved.name}' aktif secara instan tanpa restart aplikasi."
+            result_msg = f"Virtual Patch '{saved.name}' tersimpan. Periksa mode dan hasil replay."
         elif action_type == "circuit_breaker":
             prefix = params.get("path_prefix", card.location.split(" ")[-1])
             self.policy.trip_circuit_breaker(prefix, f"Quarantined via Police Card {card_id}", source="police_decision")
-            result_msg = f"Endpoint '{prefix}' dikarantina ke mode 503 Maintenance; fitur website lain tetap berjalan normal."
+            result_msg = f"Endpoint '{prefix}' dikarantina ke mode 503 Maintenance."
         else:
             raise ValueError(f"Unsupported containment action: {action_type}")
 
@@ -187,7 +191,7 @@ class PoliceAdvisor:
         }
         with self._lock:
             card.executed_actions.append(record)
-            card.status = "contained"
+            card.status = "action_recorded"
             card.updated_at = now_ts()
 
         return {"ok": True, "card_id": card_id, "status": card.status, "action": record}
@@ -234,7 +238,7 @@ class PoliceAdvisor:
                 }
             )
             if insight.deployment_status == "active":
-                card.status = "contained"
+                card.status = "action_recorded"
                 card.executed_actions.append(
                     {
                         "action_type": "autobot_auto_shield",
@@ -253,7 +257,7 @@ class PoliceAdvisor:
                             action_type="virtual_patch",
                             title=f"🤖 Aktifkan Rule AI Autobot ({insight.attack_family})",
                             description_id=f"{insight.reasoning_id} — {val_msg}",
-                            normal_user_impact="0% (sudah lolos uji mandiri anti-false-positive terhadap traffic normal).",
+                            normal_user_impact="Lolos pada sampel uji. Pantau dampak pada traffic lain.",
                             params=dict(insight.candidate_rule),
                             recommended=True,
                         ),
@@ -281,19 +285,13 @@ class PoliceAdvisor:
         evidence: Optional[EvidenceCapture],
         family: str,
     ) -> PoliceDecisionCard:
-        confirmed = bool(event.details.get("confirmed_intrusion")) or event.event_type in (
-            "sdk_idor_violation",
-            "idor_bulk_exfiltration",
-            "server_runtime_intrusion",
-        )
-        blocked_already = event.event_type in ("virtual_patch_blocked", "virtual_patch_tarpitted", "honeytoken_reuse")
-
-        if confirmed:
-            verdict = "CONFIRMED_INTRUSION"
-        elif blocked_already or event.event_type == "canary_triggered":
-            verdict = "ACTIVE_ATTACK_BLOCKED"
+        blocked_already = event.event_type in ("virtual_patch_blocked", "virtual_patch_tarpitted")
+        if event.event_type == "sdk_idor_violation":
+            verdict = "OWNER_MISMATCH"
+        elif blocked_already:
+            verdict = "RULE_MATCH_BLOCKED"
         else:
-            verdict = "PROACTIVE_VULNERABILITY"
+            verdict = "REVIEW_REQUIRED"
 
         title, exec_summary, biz_risk, neg_ctrl, fix_info, options = self._build_guidance(event, family)
 
@@ -340,8 +338,8 @@ class PoliceAdvisor:
         card.confidence = max(card.confidence, event.confidence)
         if event.severity == "critical":
             card.severity = "critical"
-        if event.details.get("confirmed_intrusion"):
-            card.verdict_badge = "CONFIRMED_INTRUSION"
+        if event.event_type == "sdk_idor_violation":
+            card.verdict_badge = "OWNER_MISMATCH"
         if not any(m["technique"] == event.mitre_technique and m["event"] == event.event_type for m in card.mitre_chain):
             card.mitre_chain.append({"tactic": event.mitre_tactic, "technique": event.mitre_technique, "event": event.event_type})
         card.timeline.append(
@@ -357,7 +355,7 @@ class PoliceAdvisor:
             card.timeline = card.timeline[-25:]
         if evidence and len(card.evidence_samples) < 5:
             card.evidence_samples.append(evidence.to_dict())
-        card.blast_radius["events_correlated"] = len(card.timeline)
+        card.blast_radius["events_correlated"] += 1
         return card
 
     def _compute_blast_radius(self, event: SecurityEvent, family: str) -> Dict[str, Any]:
@@ -369,7 +367,7 @@ class PoliceAdvisor:
             "events_correlated": 1,
             "estimated_exfil_rate_per_min": rate,
             "projected_10m_records": int(rate * 10) if rate else 0,
-            "other_services_impacted": family == "server_intrusion",
+            "other_services_impacted": None,
         }
 
     def _build_guidance(self, event: SecurityEvent, family: str):
@@ -379,19 +377,10 @@ class PoliceAdvisor:
         )
 
         if family == "idor_exfiltration":
-            count = event.details.get("unique_ids_count", 1)
-            rate = event.details.get("estimated_rate_per_min", 10)
-            title = f"Kebocoran Data Aktif (IDOR) pada {route_prefix}/:id"
-            exec_summary = (
-                f"Attacker SUDAH MASUK memakai sesi '{event.actor_id}' (IP {event.client_ip}). "
-                f"Analoginya: tamu hotel yang punya kunci kamar 101 sedang membuka kamar tamu lain satu per satu "
-                f"({count} data diakses tidak wajar)."
-            )
-            biz_risk = (
-                f"Jika didiamkan 10 menit ke depan pada kecepatan ~{rate} objek/menit, "
-                f"sekitar ~{int(rate * 10)} data pelanggan berisiko tersedot keluar."
-            )
-            neg_ctrl = "Negative Control: User normal hanya mengakses 1-2 data miliknya sendiri; aktor ini mengakses banyak ID berbeda secara cepat/lintas kepemilikan."
+            title = f"Potensi IDOR pada {route_prefix}/:id"
+            exec_summary = event.summary
+            biz_risk = "Jika akses tidak diizinkan, data pemilik lain berisiko terlihat."
+            neg_ctrl = "Periksa izin admin, akses bersama dan log aplikasi sebelum membatasi aktor."
             fix_info = VULN_FIX_PLAYBOOK["idor"]
             options = [
                 ContainmentOption(
@@ -399,7 +388,7 @@ class PoliceAdvisor:
                     action_type="freeze_actor",
                     title="Kunci Sesi Pelaku Saja (Surgical)",
                     description_id=f"Cabut akses aktor '{event.actor_id}' seketika untuk menghentikan sedotan data.",
-                    normal_user_impact="0% user normal terdampak (hanya 1 akun pelaku dikunci).",
+                    normal_user_impact="Semua sesi yang cocok dengan identitas aktor dapat terdampak.",
                     params={"actor_id": event.actor_id},
                     recommended=True,
                 ),
@@ -421,7 +410,7 @@ class PoliceAdvisor:
                     tier=3,
                     action_type="circuit_breaker",
                     title="Karantina Endpoint Ini Saja (Mode Maintenance)",
-                    description_id=f"Putus sementara hanya {route_prefix} (HTTP 503); fitur login, katalog, dan transaksi lain tetap 100% hidup.",
+                    description_id=f"Putus sementara hanya {route_prefix} (HTTP 503). Periksa fitur yang bergantung pada rute ini.",
                     normal_user_impact="Terlokalisasi hanya pada fitur detail ini.",
                     params={"path_prefix": route_prefix},
                 ),
@@ -431,16 +420,10 @@ class PoliceAdvisor:
         if family == "autobot_zero_day":
             reasons = ", ".join(event.details.get("anomaly_reasons", [])) or "pola mutasi tidak dikenal"
             score = event.details.get("anomaly_score", event.confidence)
-            title = f"🤖 Mutasi / Zero-Day Anomali di {path} (Skor {score}/100)"
-            exec_summary = (
-                f"Penyerang dari IP {event.client_ip} mengirim payload bermutasi yang melewati signature statis pada {path} "
-                f"(indikator: {reasons}). Otak AI Autobot sedang menganalisis & menguji aturan pertahanan baru secara asinkron."
-            )
-            biz_risk = (
-                "AI attacker seperti ARTEX/Decepticon sering memutasi encoding/syntax untuk melewati WAF biasa; "
-                "tanpa adaptive rule atau tarpit, eksploitasi bisa tembus dalam beberapa menit."
-            )
-            neg_ctrl = f"Baseline Control: Request menyimpang jauh dari kontrak normal {path} ({reasons})."
+            title = f"Anomali di {path} (skor {score}/100)"
+            exec_summary = f"Indikator yang tercatat untuk {event.client_ip} di {path} — {reasons}."
+            biz_risk = "Periksa apakah ada perubahan pola penggunaan atau rilis aplikasi."
+            neg_ctrl = "Bandingkan dengan sampel traffic sah dan hasil analisis Autobot."
             fix_info = {
                 "title": "Validasi Input Ketat (Allowlist) + Pertahankan Autobot Adaptive Rule",
                 "code_fix": "Terapkan validasi tipe/schema ketat pada parameter input, hindari evaluasi ekspresi dinamis, dan review rule hasil sintesis Autobot.",
@@ -451,7 +434,7 @@ class PoliceAdvisor:
                     action_type="tarpit_ip",
                     title="Aktifkan Counter-AI Decoy Labyrinth (Tarpit)",
                     description_id=f"Jebak IP {event.client_ip} ke labirin umpan palsu agar AI attacker habis waktu & token tanpa sadar diblokir.",
-                    normal_user_impact="0% user normal terdampak.",
+                    normal_user_impact="Periksa pengguna sah yang cocok dengan pembatasan ini.",
                     params={"client_ip": event.client_ip},
                     recommended=True,
                 ),
@@ -460,7 +443,7 @@ class PoliceAdvisor:
                     action_type="block_ip",
                     title="Blokir Penuh IP Penyerang",
                     description_id=f"Tolak semua request lanjutan dari {event.client_ip} dengan HTTP 403.",
-                    normal_user_impact="0% user normal terdampak.",
+                    normal_user_impact="Periksa pengguna sah yang cocok dengan pembatasan ini.",
                     params={"client_ip": event.client_ip},
                 ),
                 ContainmentOption(
@@ -475,13 +458,10 @@ class PoliceAdvisor:
             return title, exec_summary, biz_risk, neg_ctrl, fix_info, options
 
         if family == "deception_or_ai_recon":
-            title = f"Terdeteksi Pentester / AI Agent (Gaya ARTEX/Decepticon) dari {event.client_ip}"
-            exec_summary = (
-                f"Pengunjung dari IP {event.client_ip} memicu jebakan/pola scanning adaptif khas AI pentest agent. "
-                "User manusia biasa tidak mungkin menyentuh endpoint jebakan atau melakukan probing secepat ini."
-            )
-            biz_risk = "Dalam 5-10 menit ke depan, agent otomatis akan memetakan seluruh API dan mencoba merangkai exploit (SQLi/IDOR/Auth Bypass)."
-            neg_ctrl = "Negative Control: Endpoint jebakan (Canary) tidak pernah dipanggil oleh kode frontend/mobile resmi (Zero False Positive)."
+            title = f"Aktivitas yang perlu ditinjau dari {event.client_ip}"
+            exec_summary = event.summary
+            biz_risk = "Aktivitas ini dapat berasal dari pemindaian atau klien yang sah."
+            neg_ctrl = "Periksa log klien dan daftar rute aplikasi sebelum memblokir IP."
             fix_info = {
                 "title": "Pertahankan Canary Trap & Pastikan Policy Hasil Sparring Aktif",
                 "code_fix": "Review log endpoint yang baru saja di-probe attacker lalu pastikan semua route sensitif memiliki auth & validasi ketat.",
@@ -492,7 +472,7 @@ class PoliceAdvisor:
                     action_type="tarpit_ip",
                     title="Aktifkan Silent Tarpit (Kuras Waktu & Token AI)",
                     description_id=f"Alihkan IP {event.client_ip} ke respons lambat + data umpan palsu agar AI penyerang macet tanpa sadar diblokir.",
-                    normal_user_impact="0% user normal terdampak.",
+                    normal_user_impact="Periksa pengguna sah yang cocok dengan pembatasan ini.",
                     params={"client_ip": event.client_ip},
                     recommended=True,
                 ),
@@ -501,28 +481,25 @@ class PoliceAdvisor:
                     action_type="block_ip",
                     title="Blokir Penuh IP Penyerang",
                     description_id=f"Tolak semua koneksi dari {event.client_ip} dengan HTTP 403.",
-                    normal_user_impact="0% user normal terdampak (kecuali di balik NAT kantor yang sama).",
+                    normal_user_impact="Pengguna dari IP bersama juga terdampak.",
                     params={"client_ip": event.client_ip},
                 ),
             ]
             return title, exec_summary, biz_risk, neg_ctrl, fix_info, options
 
         if family == "server_intrusion":
-            title = f"INTRUSI SERVER RUNTIME: {event.details.get('rule', 'Suspicious Process')}"
-            exec_summary = (
-                f"Sensor server menangkap proses berbahaya `{event.details.get('process')}` pada host `{event.details.get('host')}`. "
-                "Ini indikasi penyerang sudah berhasil mengeksekusi perintah di dalam server (RCE / Reverse Shell)."
-            )
-            biz_risk = "Risiko sangat tinggi dalam < 5 menit: pencurian kredensial `.env`/database, eskalasi ke root, dan penyebaran ke server lain."
-            neg_ctrl = "Negative Control: Proses aplikasi web normal tidak pernah men-spawn shell interaktif atau membaca file rahasia sistem."
+            title = f"Laporan sensor server · {event.details.get('rule')}"
+            exec_summary = event.summary
+            biz_risk = "Periksa apakah proses dan perintah ini diizinkan pada host terkait."
+            neg_ctrl = "Bandingkan dengan log deployment dan aktivitas administrator."
             fix_info = VULN_FIX_PLAYBOOK["cmd_injection"]
             options = [
                 ContainmentOption(
                     tier=1,
                     action_type="readonly_actor",
-                    title="Kunci Aktor & Putus Egress",
-                    description_id="Bekukan seluruh sesi terkait & rotasi segera kredensial `.env` / DB / Cloud Token pada host terdampak.",
-                    normal_user_impact="Hanya sesi/host terkait yang diisolasi.",
+                    title="Tandai aktor sebagai read-only",
+                    description_id="Batasi operasi tulis jika identitas aktor cocok di Shield. Isolasi host harus dilakukan terpisah.",
+                    normal_user_impact="Berlaku pada permintaan yang cocok di Shield.",
                     params={"actor_id": event.actor_id},
                     recommended=True,
                 ),
@@ -547,42 +524,21 @@ class PoliceAdvisor:
                     break
             else:
                 vuln_type = "virtual_patch" if "virtual_patch" in event.event_type else "anomaly"
-        pb = VULN_FIX_PLAYBOOK.get(vuln_type, VULN_FIX_PLAYBOOK["sqli"])
-        is_confirmed = bool(event.details.get("confirmed_intrusion"))
-        if event.event_type in ("virtual_patch_blocked", "virtual_patch_tarpitted"):
-            rule_label = event.details.get("rule_name", vuln_type)
-            title = f"Serangan Dicegat Virtual Patch ({vuln_type.upper()}) di {path}"
-            exec_summary = (
-                f"Serangan bertipe {vuln_type.upper()} pada {path} dari {event.client_ip} berhasil dicegat langsung oleh "
-                f"Virtual Patch `{rule_label}` sebelum menyentuh aplikasi."
-            )
-        else:
-            title = (
-                f"CELAH TEMBUS ({vuln_type.upper()}) di {path}"
-                if is_confirmed
-                else f"Aktivitas Serangan ({event.event_type}) pada {path}"
-            )
-            exec_summary = (
-                f"Terdeteksi serangan {vuln_type.upper()} pada {path} dari {event.client_ip}. "
-                + (
-                    "PERINGATAN: Respons server menunjukkan celah ini BELUM tertutup dan berhasil mengembalikan data!"
-                    if is_confirmed
-                    else "Guardian telah mencatat bukti lengkap untuk evaluasi & pencegahan."
-                )
-            )
-        biz_risk = (
-            "Dalam hitungan menit, attacker bisa menyedot seluruh isi database atau membaca file rahasia server (.env/config)."
-            if is_confirmed
-            else "Jika ada variasi payload yang lolos, risiko kebocoran data meningkat."
-        )
-        neg_ctrl = f"Negative Control: Payload berbahaya pada {path} memicu HTTP {event.details.get('status_code', 'N/A')} dengan pola output menyimpang dari request normal."
+        pb = VULN_FIX_PLAYBOOK.get(vuln_type, {
+            "title": "Tinjau bukti di aplikasi",
+            "code_fix": "Periksa log dan perilaku normal sebelum menentukan perubahan.",
+        })
+        title = f"Indikasi {vuln_type.upper()} di {path}"
+        exec_summary = event.summary
+        biz_risk = "Periksa dampak pada aplikasi dan kemungkinan kecocokan yang keliru."
+        neg_ctrl = "Bandingkan dengan aktivitas normal pada endpoint dan periksa log otorisasi."
         options = [
             ContainmentOption(
                 tier=1,
                 action_type="virtual_patch",
                 title=f"Pasang Virtual Patch {vuln_type.upper()} Instan",
                 description_id=f"Blokir pola payload {vuln_type.upper()} di middleware pada {path} tanpa perlu ubah kode/restart server.",
-                normal_user_impact="0% — hanya payload eksploitasi yang diblokir.",
+                normal_user_impact="Request sah yang cocok dengan rule juga bisa diblokir.",
                 params={
                     "name": f"police-vp-{vuln_type}-{path.strip('/').replace('/', '-') or 'root'}",
                     "path_pattern": f"^{re.escape(path)}",
@@ -597,7 +553,7 @@ class PoliceAdvisor:
                 action_type="tarpit_ip",
                 title="Alihkan Penyerang ke Silent Tarpit",
                 description_id=f"Perlambat dan jebak IP {event.client_ip} agar tidak sempat mencoba celah lain.",
-                normal_user_impact="0% user normal terdampak.",
+                normal_user_impact="Periksa pengguna sah yang cocok dengan pembatasan ini.",
                 params={"client_ip": event.client_ip},
             ),
             ContainmentOption(
@@ -609,6 +565,8 @@ class PoliceAdvisor:
                 params={"path_prefix": path},
             ),
         ]
+        if not pb.get("virtual_patch_regex"):
+            options = [o for o in options if o.action_type != "virtual_patch"]
         return title, exec_summary, biz_risk, neg_ctrl, pb, options
 
     def _send_webhook(self, card: PoliceDecisionCard) -> None:

@@ -40,7 +40,8 @@ final class GuardianClient
                 'header' => $headers,
                 'content' => $json,
                 'timeout' => $this->timeoutSec,
-                'ignore_errors' => true,
+                'ignore_errors' => false,
+                'follow_location' => 0,
             ],
         ]);
         $raw = @file_get_contents($this->coreUrl . $path, false, $ctx);
@@ -53,9 +54,9 @@ final class GuardianClient
     }
 
     /**
-     * Assert object ownership to catch IDOR with 100% certainty.
+     * Compare actor and owner IDs using Guardian.
      *
-     * @return array{allowed: bool, violation: bool, decision_card_id: string, reason: string}
+     * @return array{checked: bool, allowed: bool, violation: bool, decision_card_id: string, reason: string}
      */
     public function assertOwner(
         string $actorId,
@@ -74,11 +75,12 @@ final class GuardianClient
             'client_ip' => $clientIp,
         ]);
 
-        if ($res === null) {
-            return ['allowed' => true, 'violation' => false, 'decision_card_id' => '', 'reason' => ''];
+        if (!is_bool($res['allowed'] ?? null) || !is_bool($res['violation'] ?? null)) {
+            return ['checked' => false, 'allowed' => true, 'violation' => false, 'decision_card_id' => '', 'reason' => 'guardian_unavailable_or_invalid'];
         }
 
         return [
+            'checked' => true,
             'allowed' => (bool)($res['allowed'] ?? true),
             'violation' => (bool)($res['violation'] ?? false),
             'decision_card_id' => (string)($res['decision_card_id'] ?? ''),

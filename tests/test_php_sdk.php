@@ -10,7 +10,7 @@ $client = new GuardianClient($coreUrl, 0.5);
 
 // 1. Legitimate ownership check
 $ok = $client->assertOwner('user_1', 'user_1', 'order', '/api/orders/1001');
-if (!$ok['allowed'] || $ok['violation']) {
+if (!$ok['checked'] || !$ok['allowed'] || $ok['violation']) {
     fwrite(STDERR, "Expected legitimate PHP SDK check to pass\n");
     exit(1);
 }
@@ -25,7 +25,7 @@ if ($bad['allowed'] || !$bad['violation'] || $bad['decision_card_id'] === '') {
 // 3. Fail-open test against unreachable endpoint
 $offline = new GuardianClient('http://127.0.0.1:1', 0.05);
 $safe = $offline->assertOwner('user_1', 'user_2');
-if (!$safe['allowed']) {
+if ($safe['checked'] || !$safe['allowed']) {
     fwrite(STDERR, "Expected PHP SDK to fail-open when core is unreachable\n");
     exit(1);
 }

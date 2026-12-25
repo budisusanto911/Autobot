@@ -111,6 +111,7 @@ class AutobotUnitTest(unittest.TestCase):
         self.assertFalse(ok_redos)
 
         # Rule that accidentally matches normal product search must be REJECTED
+        self.assertFalse(validate_candidate_rule("example", [], [])["passed"])
         val_fp = validate_candidate_rule(
             block_regex=r"Starter",
             normal_samples=["/api/products?q=Starter"],
@@ -245,6 +246,8 @@ class AutobotUnitTest(unittest.TestCase):
         rb = self.autobot.rollback_insight(ins["id"])
         self.assertTrue(rb["ok"])
         self.assertTrue(rb["removed"])
+        self.assertFalse(self.autobot.rollback_insight(ins["id"])["ok"])
+        self.assertEqual(self.autobot.stats["rules_rolled_back"], 1)
         st_after_rb, _, _ = self.shield.handle_request(
             "POST", "/api/render", {"Content-Type": "application/json"}, b'{"tpl":"{{7*7}}"}', "198.51.100.63"
         )

@@ -11,6 +11,7 @@ import (
 )
 
 type GuardResult struct {
+	Checked        bool   `json:"checked"`
 	Allowed        bool   `json:"allowed"`
 	Violation      bool   `json:"violation"`
 	DecisionCardID string `json:"decision_card_id"`
@@ -41,6 +42,7 @@ func (c *Client) WithToken(token string) *Client {
 }
 
 func (c *Client) AssertOwner(ctx context.Context, actorID, ownerID, resource, path, method, clientIP string) GuardResult {
+	fallback := GuardResult{Allowed: true, Reason: "guardian_unavailable_or_invalid"}
 	payload := map[string]string{
 		"actor_id":  actorID,
 		"owner_id":  ownerID,
@@ -51,11 +53,11 @@ func (c *Client) AssertOwner(ctx context.Context, actorID, ownerID, resource, pa
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
-		return GuardResult{Allowed: true}
+		return fallback
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.CoreURL+"/api/v1/ingest/sdk/assert-owner", bytes.NewReader(b))
 	if err != nil {
-		return GuardResult{Allowed: true}
+		return fallback
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIToken != "" {
@@ -64,13 +66,24 @@ func (c *Client) AssertOwner(ctx context.Context, actorID, ownerID, resource, pa
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		// Strict Fail-Open
-		return GuardResult{Allowed: true}
+		return fallback
 	}
 	defer resp.Body.Close()
 
-	var out GuardResult
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return GuardResult{Allowed: true}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fallback
 	}
-	return out
+	var out struct {
+		Allowed        *bool  `json:"allowed"`
+		Violation      *bool  `json:"violation"`
+		DecisionCardID string `json:"decision_card_id"`
+		Reason         string `json:"reason"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.Allowed == nil || out.Violation == nil {
+		return fallback
+	}
+	return GuardResult{
+		Checked: true, Allowed: *out.Allowed, Violation: *out.Violation,
+		DecisionCardID: out.DecisionCardID, Reason: out.Reason,
+	}
 }

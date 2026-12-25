@@ -98,7 +98,7 @@ class GuardianUnitTest(unittest.TestCase):
         cards = self.police.list_cards()
         self.assertTrue(len(cards) >= 1)
         card = cards[0]
-        self.assertEqual(card["verdict_badge"], "CONFIRMED_INTRUSION")
+        self.assertEqual(card["verdict_badge"], "REVIEW_REQUIRED")
 
         # Execute Tier 1 freeze_actor -> blocks ONLY user_mallory
         res = self.police.execute_action(card["id"], "freeze_actor", {"actor_id": "user_mallory"})

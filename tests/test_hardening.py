@@ -198,11 +198,13 @@ class HardeningRuntimeE2ETest(unittest.TestCase):
         # Python Thin SDK with valid token catches IDOR; wrong token fails open safely
         sdk_ok = GuardianClient(f"http://127.0.0.1:{self.control_port}", api_token=self.secret_token)
         res_bad = sdk_ok.assert_owner("user_mallory", "user_bob", resource="order", path="/api/orders/1002")
+        self.assertTrue(res_bad.checked)
         self.assertTrue(res_bad.violation)
         self.assertFalse(res_bad.allowed)
 
         sdk_wrong = GuardianClient(f"http://127.0.0.1:{self.control_port}", api_token="wrong-token")
         res_fo = sdk_wrong.assert_owner("user_mallory", "user_bob", resource="order", path="/api/orders/1002")
+        self.assertFalse(res_fo.checked)
         self.assertTrue(res_fo.allowed)  # Strictly fail-open!
 
     def test_2_untrusted_client_cannot_spoof_xff_or_actor_live(self) -> None:

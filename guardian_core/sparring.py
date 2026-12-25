@@ -66,12 +66,16 @@ class SparringEngine:
         self.captures: List[EvidenceCapture] = []
         self.findings: List[SparringFinding] = []
         self.last_compile_summary: Dict[str, Any] = {}
+        self._compiled_rules: Dict[str, str] = {}
         self.last_verify_report: Dict[str, Any] = {}
 
     def reset_session(self) -> None:
         with self._lock:
             self.captures.clear()
             self.findings.clear()
+            self._compiled_rules.clear()
+            self.last_verify_report = {}
+            self.last_compile_summary = {}
 
     def record_capture(self, capture: EvidenceCapture) -> None:
         with self._lock:
@@ -106,7 +110,7 @@ class SparringEngine:
                 probed_404_paths.append(cap.path)
 
             m = ID_PATH_PATTERN.match(cap.path)
-            if m and cap.status_code == 200:
+            if m and cap.method == "GET" and cap.status_code == 200:
                 idor_buckets[(cap.actor_id, m.group(1))].append(cap)
 
         # 1. Signature + Negative-Control Exploit Verification (SQLi, Traversal, XSS, CMDi)
@@ -139,8 +143,8 @@ class SparringEngine:
                     ):
                         confirmed = True
                         neg_ctrl = (
-                            f"Negative Control: Request normal rata-rata {int(avg_normal)} bytes, "
-                            f"sedangkan payload SQLi mengembalikan HTTP 200 dengan {len(cap.response_body_preview)} bytes (data dump/bypass)."
+                            f"Rata-rata panjang cuplikan normal (karakter): {int(avg_normal) if avg_normal else 'belum tersedia'}. "
+                            f"Cuplikan respons HTTP 200 berisi {len(cap.response_body_preview)} karakter."
                         )
                 elif sig_name == "path_traversal":
                     if cap.status_code == 200 and (
@@ -174,8 +178,8 @@ class SparringEngine:
                             method=cap.method,
                             parameter=param_name,
                             mitre_technique=mitre_tech,
-                            confirmed=True,
-                            summary=f"Celah {sig_name.upper()} terkonfirmasi di {cap.method} {cap.path} (parameter: {param_name}).",
+                            confirmed=False,
+                            summary=f"Indikasi {sig_name.upper()} di {cap.method} {cap.path} (parameter: {param_name}).",
                             negative_control=neg_ctrl,
                             evidence_id=cap.id,
                             replay_request={
@@ -216,9 +220,9 @@ class SparringEngine:
                                 method=cap.method,
                                 parameter="Authorization header",
                                 mitre_technique="T1078",
-                                confirmed=True,
-                                summary=f"Endpoint sensitif {cap.method} {cap.path} bisa diakses TANPA autentikasi (HTTP 200).",
-                                negative_control="Negative Control: Request tanpa header Authorization tetap mengembalikan HTTP 200 berisi data sensitif.",
+                                confirmed=False,
+                                summary=f"Endpoint sensitif {cap.method} {cap.path} merespons HTTP 200 tanpa header Authorization.",
+                                negative_control="Periksa autentikasi berbasis cookie dan isi respons sebelum menyimpulkan ada akses tanpa izin.",
                                 evidence_id=cap.id,
                                 replay_request={
                                     "method": cap.method,
@@ -246,7 +250,8 @@ class SparringEngine:
                 key = ("idor", "GET", route_prefix)
                 if key not in seen_keys:
                     seen_keys.add(key)
-                    sample = bucket[-1]
+                    paths = list(dict.fromkeys(c.path for c in bucket))[:4]
+                    sample = bucket[0]
                     pb = VULN_FIX_PLAYBOOK["idor"]
                     findings.append(
                         SparringFinding(
@@ -258,16 +263,17 @@ class SparringEngine:
                             method=sample.method,
                             parameter="path :id",
                             mitre_technique="T1530",
-                            confirmed=True,
+                            confirmed=False,
                             summary=f"Potensi kuat IDOR / Bulk Enumeration di {route_prefix}/:id — aktor '{actor_id}' sukses membuka {len(unique_ids)} objek ({', '.join(unique_ids[:5])}).",
-                            negative_control=f"Negative Control: Satu aktor mengakses {len(unique_ids)} ID objek berbeda berurutan dengan HTTP 200 tanpa pembatasan ownership/rate.",
+                            negative_control=f"Negative Control: Satu aktor mengakses {len(unique_ids)} ID objek berbeda berurutan dengan HTTP 200 saat pengamatan. Hak akses belum diverifikasi.",
                             evidence_id=sample.id,
                             replay_request={
                                 "method": sample.method,
                                 "path": sample.path,
                                 "headers": {"X-Guardian-Actor": actor_id},
                                 "body": "",
-                                "repeat_count": 6,
+                                "repeat_count": len(paths),
+                                "paths": paths,
                             },
                             recommended_virtual_patch={
                                 "name": f"sparring-idor-brake-{route_prefix.strip('/').replace('/', '-')}",
@@ -284,7 +290,10 @@ class SparringEngine:
 
         # 4. Autobot Co-Evolution: Discover Mutated / Zero-Day Exploits beyond static signatures!
         if self.autobot is not None:
-            discovered = self.autobot.discover_sparring_mutations(captures, baseline_sizes, normal_samples_by_ep)
+            # A capture already explained by a static signature is not an independent mutation.
+            recognized = {f.evidence_id for f in findings if f.vuln_type in {sig[0] for sig in ATTACK_SIGNATURES}}
+            candidates = [cap for cap in captures if cap.id not in recognized and 200 <= cap.status_code < 300]
+            discovered = self.autobot.discover_sparring_mutations(candidates, baseline_sizes, normal_samples_by_ep)
             for item in discovered:
                 cap = item["capture"]
                 vtype = item["vuln_type"]
@@ -304,7 +313,7 @@ class SparringEngine:
                         method=cap.method,
                         parameter=param_name,
                         mitre_technique=item["mitre_technique"],
-                        confirmed=True,
+                        confirmed=False,
                         summary=item["summary"],
                         negative_control=item["negative_control"],
                         evidence_id=cap.id,
@@ -341,6 +350,8 @@ class SparringEngine:
         findings = self.analyze_session()
         added_rules: List[Dict[str, Any]] = []
         added_canaries: List[str] = []
+        compiled_rules: Dict[str, str] = {}
+        created = 0
 
         for fnd in findings:
             vp_data = fnd.recommended_virtual_patch
@@ -358,6 +369,8 @@ class SparringEngine:
                 enabled=True,
             )
             saved = self.policy.add_virtual_patch(rule)
+            compiled_rules[fnd.id] = saved.id
+            created += int(saved.id == rule.id)
             added_rules.append(saved.to_dict())
 
         # Turn frequently probed 404 sensitive paths into new Canary Traps!
@@ -374,7 +387,8 @@ class SparringEngine:
         summary = {
             "compiled_at": now_ts(),
             "findings_count": len(findings),
-            "rules_added": len(added_rules),
+            "rules_added": created,
+            "rules_reused": len(added_rules) - created,
             "canaries_added": added_canaries,
             "policy_version": self.policy.version,
             "active_mode": self.policy.mode,
@@ -382,17 +396,24 @@ class SparringEngine:
             "rules": added_rules,
         }
         with self._lock:
+            self._compiled_rules = compiled_rules
+            self.last_verify_report = {}
             self.last_compile_summary = summary
         return summary
 
     def replay_verify(self, shield_base_url: str) -> Dict[str, Any]:
-        """Closed-Loop Proof-of-Fix: replays every recorded finding against Shield and proves Before vs After."""
+        """Check whether the expected compiled rule blocked each replay."""
         parsed = urllib.parse.urlparse(shield_base_url)
         host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8080
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("Expected HTTP(S) Shield URL")
+        connection = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        port = parsed.port or (443 if parsed.scheme == "https" else 8080)
 
         with self._lock:
             findings = list(self.findings)
+            rules = dict(self._compiled_rules)
+            statuses = {cap.id: cap.status_code for cap in self.captures}
 
         results: List[Dict[str, Any]] = []
         passed = 0
@@ -400,17 +421,17 @@ class SparringEngine:
         for fnd in findings:
             req = fnd.replay_request
             repeat = int(req.get("repeat_count", 1))
-            last_status = 0
+            expected = rules.get(fnd.id)
+            before = statuses.get(fnd.evidence_id)
+            last_status = None
+            outcome = "not_observed"
             last_action = ""
-            for i in range(repeat):
-                conn = http.client.HTTPConnection(host, port, timeout=5)
+            for i in range(repeat if expected else 0):
+                conn = connection(host, port, timeout=5)
                 try:
                     path = req["path"]
-                    if repeat > 1:
-                        # Simulate sequential IDs for IDOR brake verification
-                        m = ID_PATH_PATTERN.match(path)
-                        if m:
-                            path = f"{m.group(1)}/{int(m.group(2)) + i}"
+                    if req.get("paths"):
+                        path = req["paths"][i]
                     headers = dict(req.get("headers", {}))
                     headers["X-Guardian-Verify"] = "proof-of-fix"
                     body = req.get("body", "").encode("utf-8") if req.get("body") else None
@@ -419,12 +440,23 @@ class SparringEngine:
                     resp.read()
                     last_status = resp.status
                     last_action = resp.getheader("X-Guardian-Action", "")
-                    if last_status in (401, 403, 429, 503):
+                    if (last_status == 403 and last_action == "virtual_patch_blocked"
+                            and resp.getheader("X-Guardian-Rule-Id") == expected):
+                        outcome = "blocked_by_expected_rule"
                         break
+                    if last_status >= 400 or last_action:
+                        outcome = "inconclusive"
+                        break
+                except (OSError, http.client.HTTPException, ValueError):
+                    last_status = None
+                    outcome = "replay_error"
+                    break
                 finally:
                     conn.close()
 
-            is_fixed = last_status in (401, 403, 429, 503) or "tarpit" in last_action
+            if not expected:
+                outcome = "not_compiled"
+            is_fixed = outcome == "blocked_by_expected_rule"
             if is_fixed:
                 passed += 1
             results.append(
@@ -432,8 +464,10 @@ class SparringEngine:
                     "finding_id": fnd.id,
                     "vuln_type": fnd.vuln_type,
                     "endpoint": fnd.endpoint,
-                    "before": "EXPLOITED (HTTP 200)",
-                    "after": f"PROTECTED (HTTP {last_status} {last_action})" if is_fixed else f"STILL VULNERABLE (HTTP {last_status})",
+                    "before": f"HTTP {before}" if before else "unknown",
+                    "after": f"HTTP {last_status} ({outcome})" if last_status else outcome,
+                    "outcome": outcome,
+                    "expected_rule_id": expected,
                     "protected": is_fixed,
                 }
             )
@@ -442,7 +476,9 @@ class SparringEngine:
             "verified_at": now_ts(),
             "total_findings": len(findings),
             "protected_count": passed,
-            "still_vulnerable_count": len(findings) - passed,
+            "unverified_count": len(findings) - passed,
+            # No replay response alone establishes an application vulnerability.
+            "still_vulnerable_count": None,
             "all_protected": len(findings) > 0 and passed == len(findings),
             "results": results,
         }

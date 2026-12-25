@@ -142,8 +142,8 @@ class PoliceDecisionCard:
     id: str
     created_at: float
     updated_at: float
-    status: str  # "open" | "contained" | "resolved"
-    verdict_badge: str  # "CONFIRMED_INTRUSION" | "ACTIVE_ATTACK_BLOCKED" | "PROACTIVE_VULNERABILITY"
+    status: str  # "open" | "contained" | "action_recorded" | "resolved"
+    verdict_badge: str  # "REVIEW_REQUIRED" | "OWNER_MISMATCH" | "RULE_MATCH_BLOCKED"
     severity: str
     confidence: int
     title: str
