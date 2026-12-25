@@ -1,0 +1,250 @@
+<style>
+  #liveRadar { padding:0; overflow:hidden; background:linear-gradient(115deg,#101d32,#0d1729 70%); border-color:#2b405b; }
+  #liveRadar h2 { margin:0; font-size:17px; font-weight:650; gap:12px; align-items:center; }
+  .radarTop { padding:15px 18px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; border-bottom:1px solid var(--border); }
+  #streamState { font:600 11px ui-monospace,monospace; letter-spacing:1px; color:#fbbf24; }
+  #streamState[data-live=yes] { color:#5eead4; }
+  .radarSplit { display:grid; grid-template-columns:1.1fr 1fr .9fr; }
+  .radarSplit > div { min-width:0; padding:15px; }
+  .radarSplit > div+div { border-left:1px solid var(--border); }
+  .radarSplit h3 { font-size:12px; letter-spacing:.07em; font-weight:650; text-transform:uppercase; color:#a5b9d3; margin:0 0 12px; }
+  #scope { background:radial-gradient(ellipse at center,#10293a,#091426 75%); position:relative; }
+  #scope canvas { width:100%; height:280px; display:block; cursor:crosshair; }
+  #radarLegend { display:flex; flex-wrap:wrap; gap:5px 12px; align-items:center; font-size:11px; padding-top:8px; color:#bcd0e5; }
+  #radarLegend span::before, .feedRow i { content:""; width:7px; height:7px; margin-right:6px; display:inline-block; border-radius:50%; background:var(--tone); box-shadow:0 0 7px color-mix(in srgb,var(--tone) 40%,transparent); }
+  #radarInfo { min-height:28px; line-height:1.4; text-align:center; }
+  #feed { max-height:355px; overflow:auto; scrollbar-width:thin; }
+  #feed .feedRow { display:grid; grid-template-columns:10px minmax(0,1fr) auto; gap:7px; align-items:center; text-align:left; padding:10px 8px; border:1px solid transparent; border-bottom-color:#21324a; border-radius:5px; width:100%; background:none; font-weight:500; }
+  #feed .feedRow:hover,#feed .feedRow[aria-pressed=true]{ background:#1a3048; border-color:#355877; }
+  .feedRow span {overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+  .feedRow small { display:block; margin-top:4px; font:11px ui-monospace,monospace; color:#98aec8; overflow:hidden; text-overflow:ellipsis; }
+  .feedRow time {color:#a5b9d3; font:11px ui-monospace,monospace;}
+  #radarDetail { display:grid; grid-template-columns:auto minmax(0,1fr); gap:7px 13px; margin:0 0 14px; font-size:12px; }
+  #radarDetail dt {color:var(--muted);}
+  #radarDetail dd {margin:0; overflow-wrap:anywhere;}
+  #radarDetail a { color:var(--accent); }
+  #radarAnalysis {font-size:12px; line-height:1.6; margin-top:10px; white-space:pre-line; color:#c5def1;}
+  #liveRadar button:disabled { opacity:.5; cursor:default; }
+  #radarView button[aria-pressed=true] { background:#123c4b; border-color:#2d827e; color:#7ae8d9; }
+  #radarView {position:absolute; left:13px; top:12px; z-index:1;}
+  #radarView button {font-size:11px; padding:5px 9px;}
+  #radarFoot {padding:10px 16px; border-top:1px solid var(--border); line-height:1.5;}
+  #liveRadar .controls select {max-width:100%;}
+  @media(max-width:1000px){.radarSplit{grid-template-columns:1fr 1fr}.radarSplit>div:last-child{grid-column:1/-1;border-top:1px solid var(--border)}}
+  @media(max-width:680px){.radarSplit{display:block}.radarSplit>div+div{border-left:0;border-top:1px solid var(--border)} #feed{max-height:210px} main {padding:12px;} .grid-2{grid-template-columns:minmax(0,1fr)} .opt{flex-wrap:wrap}}
+</style>
+<section class="panel" id="liveRadar">
+  <div class="radarTop">
+    <h2>Radar aktivitas <span id="streamState" role="status">● MENGHUBUNGKAN</span></h2>
+    <div class="controls">
+      <select id="radarSource" aria-label="Sumber aktivitas">
+        <option value="">Semua sumber</option><option value="http">HTTP</option><option value="signal">Sinyal</option>
+        <option value="network">Jaringan</option><option value="autobot">Autobot</option>
+      </select>
+      <select id="radarFilter" aria-label="Kategori aktivitas"><option value="">Semua kategori</option></select>
+      <button id="freezeRadar">Jeda tampilan</button>
+    </div>
+  </div>
+  <div class="radarSplit">
+    <div id="scope">
+      <div class="controls" id="radarView">
+        <button aria-pressed="true" id="showRadar">Radar</button><button aria-pressed="false" id="showMap">Peta</button>
+      </div>
+      <canvas id="radarCanvas" aria-label="Visualisasi aktivitas. Pilih aktivitas yang sama dari linimasa."></canvas>
+      <div class="muted" id="radarInfo"></div>
+      <div id="radarLegend"></div>
+    </div>
+    <div>
+      <h3>Linimasa <span id="feedCount"></span></h3>
+      <div id="feed"></div>
+    </div>
+    <div>
+      <h3>Detail aktivitas</h3>
+      <dl id="radarDetail"></dl>
+      <div class="controls">
+        <button id="traceIp" disabled>Telusuri IP</button>
+        <button id="analyzeEvent" class="primary" disabled>Analisis Autobot</button>
+      </div>
+      <div id="radarAnalysis" role="status"></div>
+    </div>
+  </div>
+  <div class="muted" id="radarFoot">Menunggu data dari Control…</div>
+</section>
+<script type="module">
+const el = id => document.getElementById(id);
+const palette = {
+  traffic:["#46d6ad","Traffic"], warning:["#facc65","Perhatian"], alert:["#fb923c","Indikasi"],
+  critical:["#ff647e","Risiko tinggi"], automation:["#c084fc","Umpan / otomasi"], blocked:["#60a5fa","Ditolak Shield"]
+};
+for(const [key,[color,name]] of Object.entries(palette)){
+  const tag = document.createElement("span");
+  tag.style.setProperty("--tone",color); tag.textContent=name;
+  el("radarLegend").append(tag); el("radarFilter").add(new Option(name,key));
+}
+const canvas=el("radarCanvas"), ctx=canvas.getContext("2d");
+const reduce=matchMedia("(prefers-reduced-motion: reduce)");
+let history=[],shown=[],visible=[],picked=null,trace="",paused=false,world=false,land=null,points=[],session="",totals={},lastMessage=0;
+let dirty=true, connected=false, interrupted=false, syncStatus;
+const text=(type,value)=>{ const node=document.createElement(type); node.textContent=value; return node; };
+const clock=at=>new Date(at*1000).toLocaleTimeString("id-ID",{hour12:false});
+const color=e=>palette[e.category][0];
+function state(){
+  const live=connected && Date.now()-lastMessage<20000;
+  el("streamState").textContent=paused?"Ⅱ DIJEDA":live?"● LIVE":"● DATA BELUM TERKINI";
+  el("streamState").dataset.live=live&&!paused?"yes":"no";
+}
+setInterval(state,3000);
+const stream=new EventSource("/api/v1/radar/stream");
+stream.onmessage=msg=>{
+  const result=JSON.parse(msg.data);
+  if(result.reset){
+    interrupted=Boolean(session);
+    history=[];
+    if(session!==result.session){picked=null;trace="";paused=false;el("freezeRadar").textContent="Jeda tampilan";}
+  }
+  session=result.session;totals=result.totals;
+  history=history.concat(result.events).slice(-300);
+  connected=true;lastMessage=Date.now();state();
+  if(!paused && (result.reset || result.events.length)){shown=history;render();}
+  if(result.events.length && result.events.some(e=>e.source==="signal") && !paused){
+    clearTimeout(syncStatus);syncStatus=setTimeout(refreshAll,350);
+  }
+};
+stream.onerror=()=>{connected=false;state();};
+function choose(e){
+  picked=e;
+  const detail=el("radarDetail"); detail.replaceChildren();
+  el("radarAnalysis").textContent="";
+  el("analyzeEvent").disabled=el("traceIp").disabled=!e;
+  el("traceIp").textContent=trace?"Semua IP":"Telusuri IP";
+  if(!e){detail.append(text("dd","Pilih titik radar atau baris pada linimasa."));return;}
+  const fields=[
+    ["Waktu",clock(e.at)],["Sumber",e.origin || e.sensor || e.source],["IP sumber",e.ip],
+    [e.source==="network"?"Tujuan":"Rute",e.path],["Metode",e.method],["Port",e.port],
+    ["Hasil",e.action],["HTTP",e.status],["Skor",e.score!=null?e.score+"/100":null],
+    ["Model",e.engine],["Pola",e.family],["Aktor lokal",e.actor],["Bukti",e.evidence],
+    ["Lokasi",e.geo?.[2] || "Tidak tersedia"]
+  ];
+  for(const [name,value] of fields)if(value!=null && value!=="")detail.append(text("dt",name),text("dd",value));
+  if(e.card){
+    const link=text("a","Lihat laporan");link.href="#card-"+e.card;
+    const dd=text("dd","");dd.append(link);detail.append(text("dt","Korelasi"),dd);
+  }
+  for(const row of el("feed").children)row.setAttribute("aria-pressed",row.dataset.seq===String(e.seq));
+  dirty=true;
+}
+function render(){
+  visible=shown.filter(e=>(!trace||e.ip===trace)&&(!el("radarSource").value||e.source===el("radarSource").value)
+                         &&(!el("radarFilter").value||e.category===el("radarFilter").value));
+  const feed=el("feed"), rows=document.createDocumentFragment();
+  el("feedCount").textContent="· "+visible.length;
+  if(!visible.length)rows.append(text("p",shown.length?"Tidak ada aktivitas yang cocok.":"Belum ada data. Akses aplikasi melalui Shield atau hubungkan sensor."));
+  for(const e of [...visible].reverse()){
+    const row=document.createElement("button");
+    row.className="feedRow";row.dataset.seq=e.seq;row.style.setProperty("--tone",color(e));
+    row.setAttribute("aria-pressed",picked?.seq===e.seq);
+    const label=text("span",e.source==="http"?[e.method,e.path].join(" "):e.action==="possible_lateral_movement"?"Tinjau login antarhost":e.action.replaceAll("_"," "));
+    label.append(text("small",e.ip+" · "+(e.status||e.sensor||e.engine||e.origin||e.source)));
+    row.append(document.createElement("i"),label,text("time",clock(e.at))); row.onclick=()=>choose(e);
+    rows.append(row);
+  }
+  feed.replaceChildren(rows);
+  if(!picked || !visible.includes(picked))choose(visible.at(-1));
+  el("traceIp").disabled=!trace&&!picked;
+  el("radarFoot").textContent=(interrupted?"Riwayat disinkronkan ulang. ":"")+
+    "Sejak mulai · "+(totals.http||0)+" HTTP · "+(totals.signal||0)+" sinyal · "+(totals.network||0)+
+    " laporan jaringan · "+(totals.autobot||0)+" hasil Autobot. Tampilan memuat hingga 300 catatan."+
+    (trace?" Filter IP "+trace:"");
+  const mapped=visible.filter(e=>e.geo).length;
+  el("radarInfo").textContent=world?(land===false?"Peta gagal dimuat.":mapped+" dari "+visible.length+" catatan memiliki lokasi. Peta dasar Natural Earth."):
+    "Arah berdasarkan IP, jarak berdasarkan urutan waktu. Titik terbaru di tepi.";
+  dirty=true;
+}
+el("radarSource").onchange=el("radarFilter").onchange=render;
+el("traceIp").onclick=()=>{trace=trace?"":picked.ip;render();el("traceIp").textContent=trace?"Semua IP":"Telusuri IP";};
+el("freezeRadar").onclick=()=>{
+  paused=!paused;el("freezeRadar").textContent=paused?"Lanjutkan":"Jeda tampilan";state();
+  if(!paused){shown=history;render();}
+};
+el("analyzeEvent").onclick=async()=>{
+  const selected=picked;
+  el("analyzeEvent").disabled=true;el("radarAnalysis").textContent="Menganalisis ringkasan aktivitas…";
+  try{
+    const report=await api("/api/v1/radar/analyze",{method:"POST",body:JSON.stringify({session,seq:selected.seq}),signal:AbortSignal.timeout(130000)});
+    if(selected!==picked)return;
+    const c=report.counts;
+    el("radarAnalysis").textContent=report.ok?
+      [report.engine+(report.fallback?" · model tidak tersedia":""),"Hingga 5 menit · "+c.http_count+" HTTP · "+c.failed_logins+" login gagal",
+       report.message,report.suggestion?"Saran model · "+report.suggestion:""].filter(Boolean).join("\n"):report.message;
+  }catch(error){if(selected===picked)el("radarAnalysis").textContent=error.message+" · Pilih catatan terbaru dan coba lagi.";}
+  finally{if(selected===picked)el("analyzeEvent").disabled=false;}
+};
+function mode(map){
+  world=map;el("showMap").setAttribute("aria-pressed",world);el("showRadar").setAttribute("aria-pressed",!world);render();
+}
+el("showRadar").onclick=()=>mode(false);
+el("showMap").onclick=async()=>{
+  mode(true);
+  if(!land){try{land=(await api("/api/v1/radar/land")).rings;}catch{land=false;} render();}
+};
+const tau=2*Math.PI;
+function circle(x,y,r){ctx.beginPath();ctx.arc(x,y,r,0,tau);}
+function line(x,y,x1,y1){ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x1,y1);ctx.stroke();}
+function draw(t){
+  const w=canvas.clientWidth,h=canvas.clientHeight,scale=Math.min(2,devicePixelRatio||1);
+  if(!w||!h)return;
+  if(canvas.width!==Math.round(w*scale)||canvas.height!==Math.round(h*scale)){
+    canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
+  }
+  ctx.setTransform(scale,0,0,scale,0,0);ctx.clearRect(0,0,w,h);
+  const x=w/2,y=h/2+9,r=Math.min(w/2-12,h/2-18),unit=Math.min(w/360,(h-35)/180);
+  ctx.strokeStyle="#23485a";ctx.lineWidth=1;
+  if(world){
+    for(let i=-180;i<=180;i+=30)line(x+i*unit,y-90*unit,x+i*unit,y+90*unit);
+    for(let i=-90;i<=90;i+=30)line(x-180*unit,y+i*unit,x+180*unit,y+i*unit);
+    if(land){
+      ctx.fillStyle="#275262";ctx.strokeStyle="#447085";ctx.lineWidth=.5;
+      ctx.beginPath();
+      for(const ring of land){ring.forEach(([lon,lat],i)=>ctx[i?"lineTo":"moveTo"](x+lon*unit,y-lat*unit));ctx.closePath();}
+      ctx.fill("evenodd");ctx.stroke();
+    }
+  }else{
+    for(let n=1;n<=4;n++){circle(x,y,n*r/4);ctx.stroke();}
+    for(let i=0;i<12;i++)line(x,y,x+Math.cos(i*tau/12)*r,y+Math.sin(i*tau/12)*r);
+    for(let i=0;i<72;i++){
+      const a=i*tau/72,len=i%6?3:7;
+      line(x+Math.cos(a)*(r-len),y+Math.sin(a)*(r-len),x+Math.cos(a)*r,y+Math.sin(a)*r);
+    }
+    if(!reduce.matches&&!paused&&connected){
+      const a=t/1800,fade=ctx.createConicGradient(a-1,x,y);
+      fade.addColorStop(0,"#22d3aa00");fade.addColorStop(1/tau,"#22d3aa4d");fade.addColorStop(1/tau+.001,"#22d3aa00");
+      ctx.fillStyle=fade;circle(x,y,r);ctx.fill();ctx.strokeStyle="#36bda9";line(x,y,x+r*Math.cos(a),y+r*Math.sin(a));
+    }
+    ctx.fillStyle="#64e1ce";circle(x,y,3);ctx.fill();
+  }
+  points=[];
+  visible.forEach((e,i)=>{
+    if(world&&!e.geo)return;
+    let hash=2166136261;
+    for(const ch of e.ip)hash=Math.imul(hash^ch.charCodeAt(0),16777619);
+    hash=Math.imul(hash^(hash>>>16),0x45d9f3b);
+    const a=(hash>>>0)/4294967296*tau,dist=(r-10)*(.14+.86*(i+1)/visible.length);
+    const px=x+(world?e.geo[1]*unit:Math.cos(a)*dist),py=y+(world?-e.geo[0]*unit:Math.sin(a)*dist);
+    points.push([px,py,e]);
+    ctx.fillStyle=color(e);ctx.globalAlpha=.15;circle(px,py,9);ctx.fill();ctx.globalAlpha=1;
+    circle(px,py,4);ctx.fill();
+    if(picked===e){ctx.strokeStyle="white";circle(px,py,7);ctx.stroke();}
+  });
+}
+canvas.onclick=ev=>{
+  const hit=points.map(([x,y,e])=>[Math.hypot(x-ev.offsetX,y-ev.offsetY),e]).reverse().sort((a,b)=>a[0]-b[0])[0];
+  if(hit&&hit[0]<14)choose(hit[1]);
+};
+let last=0;
+function animate(t){
+  if(dirty||(!world&&connected&&!paused&&!reduce.matches&&t-last>50)){draw(t);last=t;dirty=false;}
+  requestAnimationFrame(animate);
+}
+new ResizeObserver(()=>{dirty=true;}).observe(canvas);
+render();requestAnimationFrame(animate);
+</script>

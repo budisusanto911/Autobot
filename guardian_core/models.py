@@ -15,6 +15,7 @@ SECRET_HEADER_KEYS = {
     "cookie",
     "set-cookie",
     "x-api-key",
+    "x-guardian-token",
     "x-auth-token",
     "proxy-authorization",
 }

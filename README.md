@@ -8,6 +8,12 @@
 
 [Instalasi](#instalasi--cara-pakai-langsung-ke-aplikasi-nyata-kamu) · [Interpretasi hasil](#cara-membaca-hasil) · [Diagnosis](#membaca-hasil-pemeriksaan)
 
+## Radar aktivitas
+
+Buka [panduan radar dan sensor](docs/radar.md) untuk menyambungkan log jaringan, mengatur lokasi dan menguji Autobot. Di dashboard, pilih titik atau baris linimasa lalu tekan **Analisis Autobot**. Jalankan `guardian autobot --test` untuk memeriksa mesin aktif menggunakan data sintetis.
+
+[Pratinjau radar](docs/screenshots/03-radar.png) · [Pratinjau peta](docs/screenshots/04-radar-map.png) · Kedua gambar memakai data uji lokal.
+
 ## Arsitektur dan alur request
 
 ```text
@@ -29,6 +35,8 @@ Klien → Shield :8080 → aplikasi backend
 | [Police Advisor](guardian_core/police.py) | Korelasi event, skor, opsi pembatasan dan riwayat tindakan | Skor 0–100 berasal dari heuristik atau model. Skor 90 tidak berarti peluang insiden 90%. |
 | [Dashboard](guardian_core/dashboard.py) dan [SDK](sdks/) | Status runtime, hasil replay, perbandingan aktor dan pemilik | Aplikasi menentukan izin akses. SDK Python, PHP dan Node juga menyediakan pengiriman laporan sensor. |
 
+**Perubahan kompatibilitas** — Akses Control dari luar loopback kini memerlukan token, kecuali endpoint kesehatan dan pengiriman jaringan dengan token sensor. Jika sebelumnya memakai nilai Bearer berawalan `user_` atau `tok_` sebagai ID aktor, tinjau kembali pemetaan aktor dan pembatasan tersimpan karena fingerprint sekarang berlaku untuk semua Bearer.
+
 ## Cara membaca hasil
 
 - **`REVIEW_REQUIRED`** menandai aktivitas yang perlu diperiksa. Misalnya, seorang admin bisa membuka beberapa order secara sah. **`OWNER_MISMATCH`** menunjukkan dua ID berbeda. **`RULE_MATCH_BLOCKED`** menunjukkan tindakan pada request yang cocok. Ketiganya tidak membuktikan kebocoran data.
@@ -40,12 +48,13 @@ Klien → Shield :8080 → aplikasi backend
 
 ## Hasil uji lokal
 
-Pada revisi ini, **46 tes unittest lulus** di Python 3.12 dan 3.15. Uji Node.js dan Go dijalankan terpisah. Lihat [perintah pengujian](#6-menjalankan-automated-test-suite).
+Pada revisi ini, **56 tes unittest lulus** di Python 3.12 dan 3.15. Uji Node.js dan Go dijalankan terpisah. Lihat [perintah pengujian](#6-menjalankan-automated-test-suite).
 
 | Pengujian | Hasil yang diperiksa |
 | --- | --- |
 | [Sparring dan replay HTTP](tests/test_guardian_e2e.py) | Tiga rekaman bukti berbeda menghasilkan tiga temuan. Ketiga replay diblokir oleh rule yang sesuai. |
 | [Keakuratan laporan](tests/test_reporting.py) | Status HTTP tanpa ID rule yang cocok tidak dihitung sebagai proteksi. Timeout, respons SDK tidak lengkap dan ID berbeda ditangani terpisah. |
+| [Radar](tests/test_radar.py) | Stream HTTP, token sensor, korelasi login, peta lokal, analisis agregat dan kegagalan model. |
 | [Pemilihan model](tests/test_model_routing.py) | Ganti model saat worker berjalan, kegagalan model, pemulihan, verifikasi kedua, penyimpanan feedback dan pemanggilan API tiruan. |
 | [Autobot](tests/test_autobot.py) | Skenario lokal untuk pola termutasi, shadow, promote, rollback dan respons LLM tiruan. |
 | [HTTP dan startup](tests/test_runtime.py), [hardening](tests/test_hardening.py) | Body terpotong, port terpakai, diagnosis status, token Control, batas request dan proxy tepercaya. |
@@ -207,6 +216,8 @@ server {
 | `GUARDIAN_TRUSTED_PROXIES` | `127.0.0.1,::1` | Daftar IP/CIDR proxy tepercaya (mis. `127.0.0.1,10.0.0.0/8`) yang boleh meneruskan `X-Forwarded-For` & `X-Guardian-Actor` (isi `""` untuk tidak percaya header siapa pun) |
 | `GUARDIAN_MAX_BODY_BYTES` | `1048576` (1 MiB) | Batas body Shield dalam byte (minimum 1024). Control API menggunakan batas yang sama hingga maksimum 1 MiB. |
 | `GUARDIAN_CONTROL_TOKEN` | `""` | Secret token untuk mengunci Dashboard & Control API `:9090` (mendukung `Authorization: Bearer`, `X-Guardian-Token`, dan browser Basic Auth) |
+| `GUARDIAN_SENSOR_TOKEN` | kosong | Token khusus pengiriman metadata jaringan. Gunakan nilai yang berbeda dari token Control. |
+| `GUARDIAN_GEO_CSV` | kosong | File lokal pemetaan CIDR ke koordinat untuk radar. |
 | `GUARDIAN_LLM_PROVIDER` | *(offline)* | `openai_compatible` (Ollama/vLLM/OpenAI) atau `gemini` |
 | `GUARDIAN_LLM_URL` | `""` | Endpoint chat completions (mis. `http://127.0.0.1:11434/v1/chat/completions`) |
 | `GUARDIAN_LLM_MODEL` | `""` | Nama model (mis. `llama3.1`, `gemini-2.5-flash`) |
@@ -360,7 +371,7 @@ if currentUserID != order.OwnerID || !res.Allowed {
 }
 ```
 
-> **Tip Control Auth & Actor Tracking:** Jika `--control-token` / `GUARDIAN_CONTROL_TOKEN` diaktifkan di `:9090`, kirimkan token tersebut via `api_token="..."` (Python), `apiToken: "..."` (Node), parameter ke-3 `GuardianClient($url, 0.25, $token)` (PHP), atau `NewClient(url).WithToken(token)` (Go). Header `X-Guardian-Actor` hanya dipercaya jika berasal dari IP di `GUARDIAN_TRUSTED_PROXIES`; dari client luar, header tersebut otomatis dihapus (*stripped*) dan identitas sesi diambil dari `Authorization: Bearer` (fingerprint `SHA-256` untuk token biasa, sedangkan awalan `user_` dan `tok_` dipertahankan) atau IP peer asli.
+> **Tip Control Auth & Actor Tracking:** Jika `--control-token` / `GUARDIAN_CONTROL_TOKEN` diaktifkan di `:9090`, kirimkan token tersebut via `api_token="..."` (Python), `apiToken: "..."` (Node), parameter ke-3 `GuardianClient($url, 0.25, $token)` (PHP), atau `NewClient(url).WithToken(token)` (Go). Header `X-Guardian-Actor` hanya dipercaya jika berasal dari IP di `GUARDIAN_TRUSTED_PROXIES`; dari client luar, header tersebut otomatis dihapus (*stripped*) dan identitas sesi diambil dari `Authorization: Bearer` (fingerprint `SHA-256` untuk semua token, termasuk awalan `user_` dan `tok_`) atau IP peer asli.
 
 ---
 

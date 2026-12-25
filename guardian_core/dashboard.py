@@ -1,10 +1,13 @@
 """Embedded single-file Security Operations Dashboard for Guardian Suite (zero build step)."""
 
+from pathlib import Path
+
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:,">
   <title>Guardian Suite — Shield, Sparring, Police & Autobot</title>
   <style>
     :root {
@@ -78,6 +81,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <main>
     <section class="stats" id="statsBar"></section>
+    <!-- RADAR -->
 
     <div class="grid-2">
       <section class="panel">
@@ -109,6 +113,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div id="routingMessage" role="status" class="muted"></div>
             <div id="modelMetrics" class="muted"></div>
           </details>
+          <div class="controls" style="margin:12px 0">
+            <select id="testTarget" aria-label="Model yang diuji"></select>
+            <button id="testEngine" type="button" onclick="testEngine()">Uji Autobot</button>
+            <span id="testResult" class="muted" role="status"></span>
+          </div>
           <div id="autobotBox"><p class="muted">Memuat status Otak AI Autobot...</p></div>
         </section>
 
@@ -131,7 +140,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function api(path, opts = {}) {
       const res = await fetch(path, {
         headers: { "Content-Type": "application/json" },
-        signal: AbortSignal.timeout(opts.method === "POST" ? 60000 : 8000),
+        signal: AbortSignal.timeout(opts.method === "POST" ? 65000 : 8000),
         ...opts,
       });
       if (!res.ok) throw new Error(`Control API HTTP ${res.status}`);
@@ -163,8 +172,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     };
 
+    async function testEngine() {
+      const button = document.getElementById("testEngine");
+      const result = document.getElementById("testResult");
+      const model = document.getElementById("testTarget").value;
+      button.disabled = true;
+      result.textContent = "Menguji data sintetis…";
+      try {
+        const report = await api("/api/v1/autobot/test", {method:"POST", body: JSON.stringify({model})});
+        result.textContent = report.engine ? [report.engine, report.message, report.elapsed_ms + " ms"].join(" · ") : report.message;
+      } catch (error) {
+        result.textContent = error.message;
+      } finally { button.disabled = false; }
+    }
+
     function renderModels(ab) {
       const {models, routes, metrics} = ab.routing;
+      const target = document.getElementById("testTarget");
+      const choices = routes.offline ? [""] : [routes.primary, ...models.filter(m=>m!==routes.primary)];
+      if (target.dataset.choices !== JSON.stringify(choices)) {
+        target.dataset.choices = JSON.stringify(choices);
+        target.replaceChildren(...choices.map(m=>new Option(m || "Statistik lokal",m)));
+      }
       routingForm.style.display = models.length ? "grid" : "none";
       document.getElementById("modelHint").textContent = models.length
         ? "Model memakai provider yang sama. Pilih pemeriksa yang berbeda. Pengaturan ini berlaku sampai restart."
@@ -307,7 +336,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="stat"><div class="label">Rule tersimpan</div><div class="val" style="color:var(--yellow)">${status.policy.virtual_patches.length}</div></div>
       `;
 
-      document.getElementById("cardCount").textContent = `${cards.cards.length} insiden`;
+      document.getElementById("cardCount").textContent = `${cards.cards.length} laporan`;
       if (!cards.cards.length) {
         document.getElementById("decisionCards").innerHTML = '<p class="muted">Belum ada laporan yang tercatat.</p>';
       } else {
@@ -315,7 +344,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const vm = viewMode[c.id] || "exec";
           const badgeClass = c.status === "contained" ? "b-ok" : "b-warn";
           return `
-            <div class="card ${c.status === "contained" ? "contained" : "crit"}">
+            <div id="card-${c.id}" class="card ${c.status === "contained" ? "contained" : "crit"}">
               <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
                 <strong>${escapeText(c.title)}</strong>
                 <span class="badge ${badgeClass}">${c.verdict_badge} · skor ${c.confidence}/100</span>
@@ -330,8 +359,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <p class="muted" style="margin:0 0 8px;">⚠️ <strong>Risiko yang perlu diperiksa:</strong> ${escapeText(c.business_risk_10m)}</p>
               ` : `
                 <p style="font-size:12px; margin:10px 0 6px;"><strong>Pemeriksaan lanjutan:</strong> ${escapeText(c.negative_control)}</p>
-                <p style="font-size:12px; margin:0 0 6px;"><strong>MITRE Chain:</strong> ${c.mitre_chain.map(m => `${m.tactic} (${m.technique})`).join(" → ")}</p>
-                <p style="font-size:12px; margin:0 0 6px;"><strong>Perbaikan Permanen:</strong> ${c.permanent_fix.code_fix || "-"}</p>
+                <p style="font-size:12px; margin:0 0 6px;"><strong>MITRE Chain:</strong> ${c.mitre_chain.map(m => `${escapeText(m.tactic)} (${escapeText(m.technique)})`).join(" → ")}</p>
+                <p style="font-size:12px; margin:0 0 6px;"><strong>Perbaikan Permanen:</strong> ${escapeText(c.permanent_fix.code_fix || "-")}</p>
                 <pre>${escapeText(JSON.stringify(c.timeline.slice(-4), null, 2))}</pre>
               `}
               <div class="options">
@@ -339,7 +368,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                   <div class="opt">
                     <div>
                       <div style="font-size:12px; font-weight:700;">Tier ${o.tier}: ${escapeText(o.title)} ${o.recommended ? '<span class="badge b-ok">REKOMENDASI</span>' : ''}</div>
-                      <div class="muted">${escapeText(o.description_id)} · <em>Dampak user normal: ${o.normal_user_impact}</em></div>
+                      <div class="muted">${escapeText(o.description_id)} · <em>Dampak user normal: ${escapeText(o.normal_user_impact)}</em></div>
                     </div>
                     <button class="${o.tier === 3 ? 'danger' : 'primary'}" onclick='runAction("${c.id}", "${o.action_type}", ${escapeText(JSON.stringify(o.params))})'>Eksekusi</button>
                   </div>
@@ -376,7 +405,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         abHtml += ab.insights.slice(0, 6).map(ins => `
           <div class="pill" style="margin-bottom:6px; display:block; border-color:${ins.deployment_status === 'active' ? 'var(--green)' : (ins.deployment_status === 'rejected' ? 'var(--red)' : 'var(--accent)')}">
             <div style="display:flex; justify-content:space-between; gap:6px;">
-              <strong>[${escapeText(ins.attack_family.toUpperCase())}] ${ins.method} <code>${escapeText(ins.endpoint)}</code></strong>
+              <strong>[${escapeText(ins.attack_family.toUpperCase())}] ${escapeText(ins.method)} <code>${escapeText(ins.endpoint)}</code></strong>
               <span class="badge ${ins.deployment_status === 'active' ? 'b-ok' : (ins.deployment_status === 'rejected' ? 'b-crit' : 'b-warn')}">${ins.deployment_status.toUpperCase()}</span>
             </div>
             <div class="muted" style="margin-top:3px;">${escapeText(ins.reasoning_id)}</div>
@@ -400,7 +429,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (sp.findings.length) {
         spHtml += `<div style="margin-top:8px;">` + sp.findings.map(f => `
           <div class="pill" style="margin-bottom:6px; display:block;">
-            <strong>[${f.vuln_type.toUpperCase()}]</strong> ${f.method} <code>${escapeText(f.endpoint)}</code> — ${escapeText(f.summary)}
+            <strong>[${f.vuln_type.toUpperCase()}]</strong> ${escapeText(f.method)} <code>${escapeText(f.endpoint)}</code> — ${escapeText(f.summary)}
           </div>
         `).join("") + `</div>`;
       }
@@ -427,7 +456,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div style="margin-bottom:10px;">
           <strong style="font-size:12px;">Virtual Patches (${p.virtual_patches.length}):</strong>
           <div class="pill-list" style="margin-top:4px;">
-            ${p.virtual_patches.length ? p.virtual_patches.map(r => `<span class="pill">${escapeText(r.name)} (${r.source})</span>`).join("") : '<span class="muted">Belum ada rule</span>'}
+            ${p.virtual_patches.length ? p.virtual_patches.map(r => `<span class="pill">${escapeText(r.name)} (${escapeText(r.source)})</span>`).join("") : '<span class="muted">Belum ada rule</span>'}
           </div>
         </div>
         <div style="margin-bottom:10px;">
@@ -452,4 +481,4 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>
-"""
+""".replace("<!-- RADAR -->", Path(__file__).with_name("radar.html").read_text(encoding="utf-8"))

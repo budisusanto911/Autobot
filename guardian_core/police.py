@@ -27,7 +27,8 @@ from .sparring import VULN_FIX_PLAYBOOK
 class PoliceAdvisor:
     """Turns raw security signals into human-understandable Decision Cards with 1-click containment."""
 
-    def __init__(self, policy_store: PolicyStore) -> None:
+    def __init__(self, policy_store: PolicyStore, on_event=None) -> None:
+        self.on_event = on_event
         self.policy = policy_store
         self._lock = threading.RLock()
         self.events: Deque[SecurityEvent] = collections.deque(maxlen=500)
@@ -56,6 +57,9 @@ class PoliceAdvisor:
                 card = self._create_card(event, evidence, family)
                 self.cards[card.id] = card
                 self._incident_index[corr_key] = card.id
+
+        if self.on_event:
+            self.on_event(event, card)
 
         # Optional async webhook / LLM enrichment (strictly fail-open)
         if self.webhook_url:
@@ -375,6 +379,12 @@ class PoliceAdvisor:
         route_prefix = event.details.get("route_prefix") or (
             re.sub(r"/\d+$", "", path) if re.search(r"/\d+$", path) else path
         )
+
+        if family == "possible_lateral_movement":
+            return ("Tinjau rangkaian login internal", event.summary,
+                    "Akses berantai bisa berasal dari pekerjaan admin yang sah atau penyalahgunaan akun.",
+                    "Cocokkan waktu, akun, dan sesi pada ketiga host.",
+                    {"code_fix": "Periksa log autentikasi dan izin antarhost sebelum mengambil tindakan."}, [])
 
         if family == "idor_exfiltration":
             title = f"Potensi IDOR pada {route_prefix}/:id"

@@ -20,11 +20,11 @@ def _auth_headers(token: str = "") -> dict:
     return hdrs
 
 
-def _post_json(url: str, payload: dict, token: str = "") -> dict:
+def _post_json(url: str, payload: dict, token: str = "", timeout: int = 10) -> dict:
     data = json.dumps(payload).encode("utf-8")
     hdrs = {"Content-Type": "application/json", **_auth_headers(token)}
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -78,6 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     p_autobot.add_argument("--control", default="http://127.0.0.1:9090")
     p_autobot.add_argument("--control-token", default=os.environ.get("GUARDIAN_CONTROL_TOKEN", ""))
 
+    p_sensor = sub.add_parser("sensor", help="Read authorized network metadata from stdin as JSON Lines")
+    p_sensor.add_argument("--control", default="http://127.0.0.1:9090")
+    p_autobot.add_argument("--test", action="store_true", help="Check engine with synthetic data")
     p_doc = sub.add_parser(
         "doctor",
         help="Verify real upstream connectivity, Guardian health, and production hardening settings",
@@ -150,6 +153,33 @@ def main(argv: list[str] | None = None) -> int:
         res = _get_json(f"{args.control}/api/v1/status", token=args.control_token)
         print(json.dumps(res, indent=2))
         return 0
+
+    if args.command == "sensor":
+        token = os.getenv("GUARDIAN_SENSOR_TOKEN", "").strip()
+        if not token:
+            p_sensor.error("Set GUARDIAN_SENSOR_TOKEN")
+        endpoint = urllib.parse.urlsplit(args.control)
+        if endpoint.scheme != "https" and not (endpoint.scheme == "http" and endpoint.hostname in ("127.0.0.1", "localhost", "::1")):
+            p_sensor.error("Use HTTPS for remote sensors")
+        failed = False
+        for index, line in enumerate(sys.stdin, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict) or len(line) > 4096:
+                    raise ValueError("Invalid record")
+                res = _post_json(args.control.rstrip("/") + "/api/v1/ingest/network", row, token)
+                print(json.dumps(res), flush=True)
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                print(f"Sensor record {index} failed ({type(exc).__name__})", file=sys.stderr)
+                failed = True
+        return int(failed)
+
+    if args.command == "autobot" and args.test:
+        res = _post_json(f"{args.control}/api/v1/autobot/test", {}, args.control_token, timeout=65)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.command == "autobot":
         res = _get_json(f"{args.control}/api/v1/autobot/status", token=args.control_token)

@@ -32,6 +32,7 @@ from .models import (
     VirtualPatchRule,
     new_id,
     now_ts,
+    redact_text,
 )
 from .policy import PolicyStore
 from .routing import ModelRouter
@@ -866,7 +867,7 @@ class AutobotBrain:
             "actor_id": event.actor_id,
             "anomaly_reasons": event.details.get("anomaly_reasons", []),
             "current_request": {
-                "query": evidence.query if evidence else "",
+                "query": redact_text(urllib.parse.unquote(evidence.query), 400) if evidence else "",
                 "body_preview": evidence.request_body[:400] if evidence else "",
                 "status_code": evidence.status_code if evidence else event.details.get("status_code", 0),
                 "response_preview": evidence.response_body_preview[:300] if evidence else "",
@@ -880,7 +881,7 @@ class AutobotBrain:
                 }
                 for s in actor_sequence[-10:]
             ],
-            "normal_endpoint_examples": normal_samples[:5],
+            "normal_endpoint_examples": [redact_text(urllib.parse.unquote(x), 400) for x in normal_samples[:5]],
         }
         user_prompt = (
             "Analyze the following untrusted HTTP security telemetry and produce the defensive JSON response.\n"
@@ -890,6 +891,70 @@ class AutobotBrain:
         )
 
         return user_prompt
+
+    def test_engine(self, model=None) -> dict:
+        """Probe with synthetic data only. Never pass the answer to the deployment pipeline."""
+        if not self.policy.autobot_enabled:
+            return {"ok": False, "message": "Autobot dinonaktifkan."}
+        routes = self.router.routes
+        started = time.monotonic()
+        if routes.offline:
+            if model:
+                raise ValueError("Offline mode is active")
+            event = SecurityEvent("fixture", now_ts(), "local", "test", "low", 60, "", "",
+                                  "127.0.0.1", "test", "GET", "/fixture/{{sample}}", "Local self-test")
+            analysis = self._statistical_synthesize(event, None, [], ["/catalog"])
+            result = validate_candidate_rule((analysis or {}).get("candidate_regex", ""), ["/catalog"], [event.path])
+            ok = result["passed"]
+            engine = "statistical_learner"
+            message = "Uji rule lokal lulus." if ok else "Uji rule lokal gagal."
+        else:
+            model = model or routes.primary
+            if model not in self.router.models:
+                raise ValueError("Unknown model")
+            engine = self.engine_label(model)
+            if model == routes.reviewer:
+                response = self._call_model(model, 'Return only the JSON object {"approve":false}.',
+                                            "Synthetic response-format check", review=True)
+                ok = response is not None and response["approve"] is False
+            else:
+                response = self._call_model(model, SYSTEM_PROMPT,
+                                            "Synthetic routine GET /catalog, status 200. No suspicious signals.")
+                ok = response is not None and response["verdict"] == "benign"
+            message = ("Model mengembalikan respons benign atau tinjauan yang diharapkan." if ok else
+                       "Uji gagal. Cek nama model, endpoint, kredensial, jeda dan format JSON.")
+        return {"ok": ok, "engine": engine, "message": message,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 2)}
+
+    def assess_radar(self, counts: dict) -> dict:
+        """Read-only triage. Never submit raw sensor or HTTP records to a model here."""
+        if not self.policy.autobot_enabled:
+            return {"ok": False, "message": "Autobot dinonaktifkan."}
+        urgent = counts["lateral_signal"] or counts["critical_signals"] > 0
+        if counts["lateral_signal"]:
+            message = "Periksa log login di ketiga host dan cocokkan dengan jadwal admin. Akses berantai belum membuktikan intrusi."
+        elif counts["failed_logins"] >= 3:
+            message = "Ada beberapa kegagalan login. Cocokkan dengan catatan autentikasi dan aktivitas sah dari IP ini."
+        elif urgent or counts["alerts"] or counts["automation_signals"]:
+            message = "Tinjau sinyal dan bukti terkait. Periksa izin dan kemungkinan IP dipakai bersama."
+        elif counts["blocked_http"]:
+            message = "Periksa alasan penolakan Shield dan dampaknya terhadap permintaan sah."
+        else:
+            message = "Belum ada sinyal khusus pada potongan data ini. Periksa cakupan sensor sebelum menyimpulkan."
+        report = {"ok": True, "engine": "local_rules", "counts": counts, "message": message, "fallback": False}
+        routes = self.router.routes
+        for model in routes.choose(90 if urgent else 50):
+            if routes is not self.router.routes or not self.policy.autobot_enabled:
+                break
+            answer = self._call_model(model, SYSTEM_PROMPT,
+                "Read-only triage of aggregate counts from up to five minutes for one source. "
+                "In reasoning_id give concise defensive recommendations in Indonesian. "
+                "Do not claim compromise or generate rules. " + json.dumps(counts))
+            if answer and isinstance(answer.get("reasoning_id"), str) and answer["reasoning_id"].strip():
+                report.update(engine=self.engine_label(model), suggestion=answer["reasoning_id"][:500])
+                return report
+        report["fallback"] = not routes.offline
+        return report
 
     def _call_model(self, model: str, system: str, prompt: str, review: bool = False) -> Optional[dict]:
         if not self.router.ready(model):
@@ -935,7 +1000,7 @@ class AutobotBrain:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=self.router.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
+                body = json.loads(resp.read(1_048_576).decode("utf-8"))
             return body["candidates"][0]["content"]["parts"][0]["text"]
 
         # OpenAI-compatible (Ollama /v1/chat/completions, vLLM, LM Studio, OpenAI)
@@ -957,7 +1022,7 @@ class AutobotBrain:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.router.timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+            body = json.loads(resp.read(1_048_576).decode("utf-8"))
         return body["choices"][0]["message"]["content"]
 
     def _parse_llm_json(self, raw_text: str) -> Optional[Dict[str, Any]]:

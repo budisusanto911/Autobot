@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
 import json
 import os
 import re
 import threading
+import time
+from pathlib import Path
 from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -20,6 +23,7 @@ from .dashboard import DASHBOARD_HTML
 from .models import VirtualPatchRule, new_id
 from .police import PoliceAdvisor
 from .policy import PolicyStore
+from .radar import Radar
 from .shield import ATTACK_SIGNATURES, ShieldEngine
 from .sparring import SparringEngine
 from .websocket_guard import is_websocket_upgrade, proxy_websocket_connection
@@ -96,19 +100,19 @@ def _check_control_auth(headers: Dict[str, str], expected_token: str) -> bool:
         elif kl == "authorization":
             auth_hdr = v.strip()
 
-    if token_hdr and hmac.compare_digest(token_hdr, expected_token):
+    if token_hdr and hmac.compare_digest(token_hdr.encode(), expected_token.encode()):
         return True
 
     if auth_hdr.lower().startswith("bearer "):
         supplied = auth_hdr[7:].strip()
-        return hmac.compare_digest(supplied, expected_token)
+        return hmac.compare_digest(supplied.encode(), expected_token.encode())
 
     if auth_hdr.lower().startswith("basic "):
         try:
             decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="replace")
             if ":" in decoded:
                 _, pwd = decoded.split(":", 1)
-                return hmac.compare_digest(pwd, expected_token)
+                return hmac.compare_digest(pwd.encode(), expected_token.encode())
         except Exception:
             return False
 
@@ -164,10 +168,20 @@ class GuardianRuntime:
             control_token if control_token is not None else os.environ.get("GUARDIAN_CONTROL_TOKEN", "")
         ).strip()
 
-        self.police = PoliceAdvisor(self.policy)
+        self.sensor_token = os.environ.get("GUARDIAN_SENSOR_TOKEN", "").strip()
+        if self.sensor_token and self.sensor_token == self.control_token:
+            raise ValueError("Use different sensor and control tokens")
+        self.radar = Radar()
+        self._analysis_slot = threading.BoundedSemaphore(2)
+        self.police = PoliceAdvisor(self.policy, on_event=self.radar.event)
+
+        def record_insight(insight):
+            self.radar.insight(insight)
+            self.police.enrich_card_with_autobot(insight)
+
         self.autobot = AutobotBrain(
             self.policy,
-            on_insight=self.police.enrich_card_with_autobot,
+            on_insight=record_insight,
             llm_fn=llm_fn,
             llm_provider=llm_provider,
             llm_url=llm_url,
@@ -180,16 +194,19 @@ class GuardianRuntime:
         self.sparring = SparringEngine(self.policy, autobot=self.autobot)
 
         self._last_card_by_event: Dict[str, str] = {}
+        self._event_lock = threading.Lock()
 
         def _on_shield_event(ev: Any, evidence: Any) -> None:
             card = self.police.ingest_event(ev, evidence)
-            self._last_card_by_event[ev.id] = card.id
-            if len(self._last_card_by_event) > 200:
-                oldest = next(iter(self._last_card_by_event))
-                self._last_card_by_event.pop(oldest, None)
+            with self._event_lock:
+                self._last_card_by_event[ev.id] = card.id
+                if len(self._last_card_by_event) > 200:
+                    oldest = next(iter(self._last_card_by_event))
+                    self._last_card_by_event.pop(oldest, None)
 
         def _on_autobot_anomaly(ev: Any, evidence: Any, seq: list, normal_samples: list) -> None:
-            card_id = self._last_card_by_event.get(ev.id, "")
+            with self._event_lock:
+                card_id = self._last_card_by_event.pop(ev.id, "")
             self.autobot.submit_anomaly(ev, evidence, seq, normal_samples, card_id=card_id)
 
         self.shield = ShieldEngine(
@@ -214,6 +231,7 @@ class GuardianRuntime:
         if self._shield_server or self._control_server:
             raise RuntimeError("Guardian is already running")
         runtime = self
+        self.radar.stopped = False
 
         class ShieldHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -245,6 +263,8 @@ class GuardianRuntime:
 
                 body, err = _read_bounded_body(self.rfile, self.headers, runtime.policy.max_body_bytes)
                 if err is not None:
+                    runtime.radar.request(client_ip, self.path, self.command, 413 if err == "payload_too_large" else 400,
+                                          {"X-Guardian-Action": err})
                     if err == "payload_too_large":
                         with runtime.shield._lock:
                             runtime.shield.stats["total_requests"] += 1
@@ -277,6 +297,7 @@ class GuardianRuntime:
                 status, resp_headers, resp_body = runtime.shield.handle_request(
                     self.command, self.path, headers, body or b"", client_ip, from_trusted_proxy=from_trusted
                 )
+                runtime.radar.request(client_ip, self.path, self.command, status, resp_headers)
                 self.send_response(status)
                 for k, v in resp_headers.items():
                     if k.lower() in ("content-length", "transfer-encoding", "connection"):
@@ -303,9 +324,46 @@ class GuardianRuntime:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass
 
+            def end_headers(self) -> None:
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                super().end_headers()
+
+            def _stream_radar(self):
+                if not runtime.radar.slots.acquire(blocking=False):
+                    self._send_json(429, {"error": "Radar subscriber limit reached"})
+                    return
+                try:
+                    previous = self.headers.get("Last-Event-ID", "").split(":")
+                    session, cursor = None, None
+                    if len(previous) == 2 and re.fullmatch(r"[0-9]{1,18}", previous[1]):
+                        session, cursor = previous[0], int(previous[1])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    deadline = time.monotonic() + 300
+                    while not runtime.radar.stopped and time.monotonic() < deadline:
+                        batch = runtime.radar.snapshot(cursor, session, wait=10)
+                        session, cursor = batch["session"], batch["cursor"]
+                        frame = f"id: {session}:{cursor}\ndata: {json.dumps(batch, separators=(',', ':'))}\n\n"
+                        self.wfile.write(frame.encode())
+                        self.wfile.flush()
+                        time.sleep(0.25)
+                except OSError:
+                    pass
+                finally:
+                    runtime.radar.slots.release()
+
             def _require_auth(self, is_browser_page: bool = False) -> bool:
                 if not runtime.control_token:
-                    return True
+                    if ipaddress.ip_address(self.client_address[0]).is_loopback:
+                        return True
+                    self._send_json(403, {"error": "Set GUARDIAN_CONTROL_TOKEN for remote Control access"})
+                    return False
                 headers = {k: v for k, v in self.headers.items()}
                 if _check_control_auth(headers, runtime.control_token):
                     return True
@@ -352,6 +410,9 @@ class GuardianRuntime:
 
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
+                if self.headers.get("Sec-Fetch-Site") == "cross-site" and path.startswith("/api/"):
+                    self._send_json(403, {"error": "Expected same-origin control request"})
+                    return
                 if path == "/health":
                     self._send_json(200, {"ok": True, "mode": runtime.policy.mode, "autonomy": runtime.policy.autonomy})
                     return
@@ -361,6 +422,15 @@ class GuardianRuntime:
                     self._send_html(200, DASHBOARD_HTML)
                     return
                 if not self._require_auth(is_browser_page=False):
+                    return
+                if path == "/api/v1/radar/stream":
+                    self._stream_radar()
+                    return
+                if path == "/api/v1/radar":
+                    self._send_json(200, runtime.radar.snapshot())
+                    return
+                if path == "/api/v1/radar/land":
+                    self._send_json(200, {"rings": json.loads(Path(__file__).with_name("land.json").read_text())})
                     return
                 if path == "/api/v1/status":
                     self._send_json(
@@ -413,7 +483,12 @@ class GuardianRuntime:
 
             def do_POST(self) -> None:
                 path = self.path.split("?", 1)[0]
-                if not self._require_auth(is_browser_page=False):
+                sensor_auth = (path == "/api/v1/ingest/network" and runtime.sensor_token
+                               and _check_control_auth(dict(self.headers.items()), runtime.sensor_token))
+                if not sensor_auth and not self._require_auth(is_browser_page=False):
+                    return
+                if self.headers.get("Sec-Fetch-Site", "") in ("cross-site", "same-site"):
+                    self._send_json(403, {"error": "Expected same-origin control request"})
                     return
                 try:
                     data, err = self._read_json()
@@ -422,6 +497,35 @@ class GuardianRuntime:
                         return
                     if err is not None or data is None:
                         self._send_json(400, {"error": "Invalid or incomplete HTTP request body", "code": "BAD_REQUEST"})
+                        return
+
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"error": "Expected a JSON object"})
+                        return
+                    if path == "/api/v1/ingest/network":
+                        if not runtime.control_token and not sensor_auth:
+                            self._send_json(403, {"error": "Configure a token before using network sensors"})
+                            return
+                        row, signal = runtime.radar.network(data)
+                        card = runtime.police.ingest_event(signal) if signal else None
+                        self._send_json(200, {"ok": True, "seq": row["seq"], "card_id": card.id if card else None})
+                        return
+                    if path in ("/api/v1/autobot/test", "/api/v1/radar/analyze"):
+                        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+                            self._send_json(415, {"error": "Expected application/json"})
+                            return
+                        if not runtime._analysis_slot.acquire(blocking=False):
+                            self._send_json(429, {"error": "Analysis busy"})
+                            return
+                        try:
+                            if path.endswith("/test"):
+                                report = runtime.autobot.test_engine(data.get("model"))
+                            else:
+                                counts = runtime.radar.context(data.get("seq"), data.get("session"))
+                                report = runtime.autobot.assess_radar(counts)
+                            self._send_json(200, report)
+                        finally:
+                            runtime._analysis_slot.release()
                         return
 
                     # --- Policy & Mode controls ---
@@ -554,6 +658,7 @@ class GuardianRuntime:
         return self.shield_port, self.control_port
 
     def stop(self) -> None:
+        self.radar.stop()
         # shutdown() waits forever on a server that never entered serve_forever().
         for index, server in enumerate((self._shield_server, self._control_server)):
             if server is not None:

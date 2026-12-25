@@ -15,3 +15,6 @@ guardian = "guardian_core.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["guardian_core*", "sdks*"]
+
+[tool.setuptools.package-data]
+guardian_core = ["radar.html", "land.json"]

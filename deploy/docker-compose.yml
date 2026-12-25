@@ -15,6 +15,8 @@ services:
       GUARDIAN_TRUSTED_PROXIES: "${GUARDIAN_TRUSTED_PROXIES:-}" # Hanya proxy/load balancer ini yang boleh set X-Forwarded-For & X-Guardian-Actor
       GUARDIAN_MAX_BODY_BYTES: "1048576"                      # Batas body request 1 MiB (413 Payload Too Large)
       GUARDIAN_CONTROL_TOKEN: "${GUARDIAN_CONTROL_TOKEN:-}"   # Isi secret token di production untuk kunci Dashboard & Control API (:9090)
+      GUARDIAN_GEO_CSV: "${GUARDIAN_GEO_CSV:-}"
+      GUARDIAN_SENSOR_TOKEN: "${GUARDIAN_SENSOR_TOKEN:-}"
       GUARDIAN_LLM_PROVIDER: "${GUARDIAN_LLM_PROVIDER:-}"
       GUARDIAN_LLM_URL: "${GUARDIAN_LLM_URL:-}"
       GUARDIAN_LLM_MODEL: "${GUARDIAN_LLM_MODEL:-}"

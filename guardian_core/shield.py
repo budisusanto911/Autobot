@@ -241,9 +241,6 @@ class ShieldEngine:
         auth = headers.get("Authorization") or headers.get("authorization") or ""
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
-            # Preserve explicit user_*/tok_* prefixes or compute deterministic SHA-256 fingerprint
-            if tok.startswith("user_") or tok.startswith("tok_"):
-                return tok
             digest = hashlib.sha256(tok.encode("utf-8", errors="replace")).hexdigest()[:12]
             return f"tok_{digest}"
         return f"ip:{client_ip}"
@@ -1309,7 +1306,7 @@ class ShieldEngine:
             resp_headers = {
                 k: v
                 for k, v in resp.getheaders()
-                if k.lower() not in ("transfer-encoding", "connection", "keep-alive", "x-guardian-action", "x-guardian-rule-id")
+                if k.lower() not in ("transfer-encoding", "connection", "keep-alive", "x-guardian-action", "x-guardian-rule-id", "x-guardian-status")
             }
             return resp.status, resp_headers, resp_body
         except Exception as exc:
